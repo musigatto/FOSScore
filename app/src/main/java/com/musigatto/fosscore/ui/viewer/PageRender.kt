@@ -18,6 +18,7 @@ import androidx.compose.ui.unit.IntSize
 import com.musigatto.fosscore.R
 import com.musigatto.fosscore.musicxml.LayoutSpec
 import com.musigatto.fosscore.pdf.MuPdfDoc
+import com.musigatto.fosscore.pdf.MuPdfLock
 import com.musigatto.fosscore.score.MusicXmlPages
 import com.musigatto.fosscore.score.PageSource
 import com.musigatto.fosscore.score.ScorePrecompute
@@ -31,7 +32,6 @@ import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import java.io.File
@@ -61,12 +61,13 @@ private const val RENDER_UPGRADE_RATIO = 1.25f
  * serializes draw/close, and a cancelled draw (not cancellable mid-page) cannot clash with the next
  * one or with close().
  *
- * ponytail: one mutex per document is enough; if there is ever more than one document at a time,
- * move it to FOSScoreApp. The bitmap cache lives in MuPdfDoc.
+ * There is more than one document at a time (the music of PDFs is read in the background), so the
+ * mutex is the process-wide [MuPdfLock]. The bitmap cache lives in MuPdfDoc.
  */
 internal class PagePaper(private val pdfUri: Uri) {
 
-    private val lock = Mutex()
+    // every document, every viewer: the one MuPDF lock (the music is read from PDFs in the background too)
+    private val lock = MuPdfLock.mutex
 
     /** Why the page is not there: shown in place of it. */
     var error by mutableStateOf<Int?>(null)
@@ -149,7 +150,7 @@ internal class PagePaper(private val pdfUri: Uri) {
      * layout landing in the middle of a draw is the kind of clash the mutex is there for.
      */
     suspend fun layoutPages(pages: MusicXmlPages, spec: LayoutSpec): Boolean =
-        lock.withLock { withContext(Dispatchers.Default) { pages.layout(spec) } }
+        lock.withLock { withContext(PageWork.dispatcher) { pages.layout(spec) } }
 
     /**
      * Draws [needed] (one page, or the two of a spread) at the current zoom step. A draw that fails
@@ -171,7 +172,7 @@ internal class PagePaper(private val pdfUri: Uri) {
         val fallback = needed.associateWith { bitmaps[it] }
         try {
             val session = lock.withLock {
-                withContext(Dispatchers.Default) {
+                withContext(PageWork.dispatcher) {
                     // a newer draw is already waiting for the lock: leave the whole render to it
                     if (gen != generation) return@withContext emptyMap()
                     // Single page: the draw slot is the fit × zoom step (the bitmap is shown 1:1 on
@@ -240,7 +241,7 @@ internal class PagePaper(private val pdfUri: Uri) {
         suspend fun draw(index: Int): Bitmap? {
             if (index !in 0 until pageCount || job?.isActive == false) return null
             return lock.withLock {
-                withContext(Dispatchers.Default) {
+                withContext(PageWork.dispatcher) {
                     doc.ensurePageSize(index)?.takeIf { it.height > 0f }?.let { box ->
                         val slot = ZoomMath.renderSlot(fitRect(vpW, vpH, box.width / box.height), 1f)
                         doc.render(index, slot.first, slot.second)
@@ -256,7 +257,7 @@ internal class PagePaper(private val pdfUri: Uri) {
         // Under the lock: close() recycles those bitmaps, and reading one as it is freed crashes.
         halfCut = if (showHalf && shown != null && ahead != null) {
             lock.withLock {
-                withContext(Dispatchers.Default) {
+                withContext(PageWork.dispatcher) {
                     val bands = shown.blankBands()
                     val split = HalfSplit.of(bands, ahead.blankBands())
                     // the line goes through the middle of the blank band the cut is in, clear of

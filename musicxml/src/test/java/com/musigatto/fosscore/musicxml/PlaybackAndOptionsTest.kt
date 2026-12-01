@@ -77,6 +77,48 @@ class PlaybackAndOptionsTest {
         assertFalse(o.getBoolean("adjustPageHeight"))
     }
 
+    /**
+     * The MusicXML view of a PDF keeps the PDF's lines and pages (maintainer, 2026-11-20): the
+     * breaks its file writes are kept, where a score of its own is broken to fit the screen.
+     */
+    @Test
+    fun aScoreCanKeepTheBreaksItsFileWrites() {
+        val spec = LayoutSpec(width = 1200, height = 1800)
+        assertEquals("auto", VerovioOptions.layout(spec).getString("breaks"))
+        assertEquals("encoded", VerovioOptions.layout(spec.copy(fileBreaks = true)).getString("breaks"))
+    }
+
+    /**
+     * A page laid out like its PDF fills the screen as the PDF does (maintainer, 2026-11-21): Verovio
+     * packs the lines of music at the top, two thirds of the screen for a page the PDF fills, with
+     * its staves as large. Its lines are spread over the whole page.
+     */
+    @Test
+    fun aScoreKeepingItsBreaksFillsThePageLikeItsPdf() {
+        val spec = LayoutSpec(width = 1200, height = 1800)
+        assertFalse(VerovioOptions.layout(spec).optBoolean("justifyVertically"))
+        val pdf = VerovioOptions.layout(spec.copy(fileBreaks = true))
+        assertEquals(true, pdf.getBoolean("justifyVertically"))
+        assertEquals(1.0, pdf.getDouble("justificationMaxVertical"), 0.0)
+        // the lines spread, not a piano's two staves (51 px apart for the PDF's 35, measured on the Tab 3)
+        assertEquals(0.0, pdf.getDouble("justificationBraceGroup"), 0.0)
+        // nor the staves of one line of music (a voice 182 px over its piano, Pas de boogie woogie)
+        assertEquals(0.0, pdf.getDouble("justificationStaff"), 0.0)
+        assertEquals(0.0, pdf.getDouble("justificationBracketGroup"), 0.0)
+    }
+
+    /**
+     * The last line of a page laid out like its PDF goes across the page as the PDF's does: Verovio
+     * stretched it only when it took 80 % of the width already, and the last line of Savoir aimer
+     * took half the screen (maintainer, 2026-11-21).
+     */
+    @Test
+    fun theLastLineOfAPdfGoesAcrossThePage() {
+        val spec = LayoutSpec(width = 1200, height = 1800)
+        assertFalse(VerovioOptions.layout(spec).has("minLastJustification"))
+        assertEquals(0.0, VerovioOptions.layout(spec.copy(fileBreaks = true)).getDouble("minLastJustification"), 0.0)
+    }
+
     @Test
     fun annotatingSpacesTheLinesOfMusicOut() {
         val spec = LayoutSpec(width = 1200, height = 1800)
@@ -135,6 +177,21 @@ class PlaybackAndOptionsTest {
         // Verovio names the notes of a repeat after the notes written once on the page
         val timemap = """[{"qstamp":0,"tstamp":0,"on":["n1"]},{"qstamp":2,"tstamp":1000,"on":["n1-rend2","n2-rend2"]}]"""
         assertEquals(listOf(listOf("n1"), listOf("n1", "n2")), Playback.onsetsOf(timemap).map { it.notes })
+    }
+
+    /**
+     * A note with no pitch (a snare drum's x heads over a piano, J'ai encore rêvé d'elle measure
+     * 41) is not played: Verovio gives it the MIDI key 0, which a piano would sound.
+     */
+    @Test
+    fun aNoteWithNoPitchIsNotPlayed() {
+        val unpitched = midi().also { it[43] = 0 }
+        val out = MidiEdit.edit(unpitched, 1.0, semitones = 2)
+        assertEquals(0, out[43].toInt())
+        assertEquals(0, out[44].toInt())
+        // the other notes play, moved
+        assertEquals(64, out[47].toInt())
+        assertEquals(90, out[48].toInt())
     }
 
     @Test

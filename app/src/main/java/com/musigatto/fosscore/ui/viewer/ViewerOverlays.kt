@@ -35,6 +35,7 @@ internal fun openMenuEntry(
     onOpenPreferences: () -> Unit,
     onToggleEditing: () -> Unit,
     onShowChrome: () -> Unit,
+    onConvertToMusicXml: () -> Unit,
 ) {
     when (item) {
         ViewerMenuItem.LIBRARY -> onOpenLibrary()
@@ -50,6 +51,7 @@ internal fun openMenuEntry(
         ViewerMenuItem.ANNOTATE -> if (!editing) onToggleEditing()
         ViewerMenuItem.SETTINGS -> onOpenPreferences()
         ViewerMenuItem.SHARE -> menu.show(ViewerSurface.SHARE)
+        ViewerMenuItem.TO_MUSICXML -> onConvertToMusicXml()
         // greyed out in the menu: never chosen
         else -> Unit
     }
@@ -75,10 +77,13 @@ internal fun ViewerOverlays(
     shareName: String,
     onExport: suspend (layerId: Long?, destination: Uri) -> Unit,
     onShowChrome: () -> Unit,
+    onConvertToMusicXml: () -> Unit,
     metronomeVm: MetronomeViewModel,
     playbackVm: PlaybackViewModel,
     metronome: MetronomeSettings,
     pageSource: PageSource?,
+    // the score that plays: a MusicXML score, or a PDF's companion
+    music: MusicXmlPages?,
     pageCount: Int,
     currentPage: Int,
     onJumpPage: (Int) -> Unit,
@@ -104,17 +109,20 @@ internal fun ViewerOverlays(
     tempoFactor: Float,
     panelTop: Dp,
     chromeStyle: ChromeStyle = ChromeStyle.MENU,
+    // a PDF whose music is read: shown as the PDF or as that music (null for a MusicXML score)
+    view: ScoreView? = null,
 ) {
     CompositionLocalProvider(LocalPanelTop provides panelTop, LocalChromeStyle provides chromeStyle) {
         when (surface) {
             ViewerSurface.NONE -> Unit
             ViewerSurface.MENU -> ViewerMenuPanel(
                 isMusicXml = format.isMusicXml,
+                playable = music != null,
                 onSelect = { item ->
                     menu.dismiss()
                     openMenuEntry(
                         item, menu, editing,
-                        onOpenLibrary, onOpenSetlist, onOpenPreferences, onToggleEditing, onShowChrome,
+                        onOpenLibrary, onOpenSetlist, onOpenPreferences, onToggleEditing, onShowChrome, onConvertToMusicXml,
                     )
                 },
                 onDismiss = menu::dismiss,
@@ -173,7 +181,7 @@ internal fun ViewerOverlays(
                 onDismiss = menu::dismiss,
             )
             ViewerSurface.PLAYBACK -> {
-                val writtenBpm = (pageSource as? MusicXmlPages)?.info?.tempo ?: DEFAULT_BPM
+                val writtenBpm = music?.info?.tempo ?: DEFAULT_BPM
                 val playTranspose by playbackVm.transpose.collectAsState()
                 val partSounds by playbackVm.partSounds.collectAsState()
                 val musicOff by playbackVm.musicOff.collectAsState()
@@ -195,6 +203,8 @@ internal fun ViewerOverlays(
                         resolve = { saved, score -> withContext(Dispatchers.IO) { SoundBank.resolve(context, saved, score) } },
                     )
                 }
+                // a PDF lists the parts of its music read (its companion)
+                val (listed, listedShown) = panelParts(format.isMusicXml, parts, shownIds, music?.parts)
                 PlaybackOptionsOverlay(
                     bpm = bpmOf(tempoFactor, writtenBpm),
                     writtenBpm = bpmOf(1f, writtenBpm),
@@ -210,9 +220,9 @@ internal fun ViewerOverlays(
                         menu.transpose(scoreLayout.semitones + playTranspose)
                         playbackVm.setTranspose(0)
                     }) else null,
-                    parts = parts,
-                    heard = heardParts(heardPicked, shownIds, parts),
-                    onHeard = { id, on -> playbackVm.setHeard(id, on, parts) },
+                    parts = listed,
+                    heard = heardParts(heardPicked, listedShown, listed),
+                    onHeard = { id, on -> playbackVm.setHeard(id, on, listed) },
                     partSounds = partSounds,
                     soundChoices = soundChoices,
                     onPartSound = playbackVm::setPartSound,
@@ -222,16 +232,22 @@ internal fun ViewerOverlays(
                     onDismiss = menu::dismiss,
                 )
             }
-            ViewerSurface.LAYOUT -> ScoreLayoutOverlay(
-                layout = scoreLayout,
-                parts = parts,
-                onMusicSize = menu::setMusicSize,
-                onTranspose = menu::transpose,
-                onLyrics = menu::setLyrics,
-                onKeepHiddenLyrics = menu::setKeepHiddenLyrics,
-                onPartShown = menu::setPartShown,
-                onDismiss = menu::dismiss,
-            )
+            // a PDF is laid out as printed: its panel offers the MusicXML view of its music
+            ViewerSurface.LAYOUT -> if (!format.isMusicXml) {
+                view?.let { PdfLayoutOverlay(it, onDismiss = menu::dismiss) }
+            } else {
+                ScoreLayoutOverlay(
+                    view = view,
+                    layout = scoreLayout,
+                    parts = parts,
+                    onMusicSize = menu::setMusicSize,
+                    onTranspose = menu::transpose,
+                    onLyrics = menu::setLyrics,
+                    onKeepHiddenLyrics = menu::setKeepHiddenLyrics,
+                    onPartShown = menu::setPartShown,
+                    onDismiss = menu::dismiss,
+                )
+            }
             ViewerSurface.SHARE -> LayerExportSheet(
                 editor = editor,
                 shareName = shareName,

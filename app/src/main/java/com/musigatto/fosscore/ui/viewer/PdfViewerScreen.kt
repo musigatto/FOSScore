@@ -87,6 +87,7 @@ import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.musigatto.fosscore.FOSScoreApp
+import com.musigatto.fosscore.pdf.MuPdfDoc
 import com.musigatto.fosscore.R
 import com.musigatto.fosscore.library.Stamp
 import com.musigatto.fosscore.library.StampStore
@@ -96,11 +97,13 @@ import com.musigatto.fosscore.library.isTextStamp
 import com.musigatto.fosscore.metronome.BarPages
 import com.musigatto.fosscore.metronome.Meter
 import com.musigatto.fosscore.metronome.MetronomeMode
+import com.musigatto.fosscore.metronome.Tick
 import com.musigatto.fosscore.musicxml.LayoutSpec
 import com.musigatto.fosscore.musicxml.PageGeometry
 import com.musigatto.fosscore.musicxml.Playback
 import com.musigatto.fosscore.score.MeasureAnchors
 import com.musigatto.fosscore.score.MusicXmlMarks
+import com.musigatto.fosscore.score.MusicPlaces
 import com.musigatto.fosscore.score.MusicXmlPages
 import com.musigatto.fosscore.score.MusicXmlScreen
 import com.musigatto.fosscore.score.PageSource
@@ -110,6 +113,8 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.flow.filter
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.launch
@@ -246,6 +251,8 @@ fun PdfViewerScreen(
     onToggleTheme: () -> Unit,
     onOpenPreferences: () -> Unit = {},
     sheetId: Long? = null,
+    /** The hash of the score's file: what its MusicXML companion is kept under (its uri when absent). */
+    scoreHash: String? = null,
     /** In a setlist, the setlist: ≡ in the menu opens it (the setlists otherwise). */
     onOpenSetlist: () -> Unit = onOpenLibrary,
     /**
@@ -260,6 +267,13 @@ fun PdfViewerScreen(
     setlistPlace: SetlistPlace? = null,
     /** The top bar shows on opening: the score before in the setlist was left with it. */
     chromeShown: Boolean = false,
+    /**
+     * What the playback settings (sounds, parts heard, tempo, transposition heard) are kept under:
+     * the MusicXML view of a PDF shares the PDF's.
+     */
+    settingsKey: String = pdfUri.toString(),
+    /** A PDF whose music is read: shown as the PDF or as that music; null for a MusicXML score. */
+    scoreView: ScoreView? = null,
 ) {
     val context = LocalContext.current
     val configuration = LocalConfiguration.current
@@ -276,27 +290,30 @@ fun PdfViewerScreen(
 
     // MusicXML playback: the MIDI player, the cursor and the A–B loop (PlaybackViewModel)
     val playbackVm: PlaybackViewModel = viewModel(
-        key = "playback:$pdfUri",
-        factory = PlaybackViewModel.factory(context, pdfUri.toString()),
+        key = "playback:$settingsKey",
+        factory = PlaybackViewModel.factory(context, settingsKey),
     )
     val playState by playbackVm.state.collectAsState()
     val playClicking by playbackVm.clicking.collectAsState()
-    val playTick by playbackVm.tick.collectAsState()
     val loop by playbackVm.loop.collectAsState()
-    val cursorNotes by playbackVm.cursor.collectAsState()
     val tempoFactor by playbackVm.tempo.collectAsState()
     val heardPicked by playbackVm.heard.collectAsState()
     val playbackFailed by playbackVm.failed.collectAsState()
-    val aheadNotes by playbackVm.ahead.collectAsState()
+    // The notes heard and the beats change many times a second while the music plays: they are
+    // never read here, where a change would compose this whole screen again (30 ms on the Tab 3,
+    // at every note: the bar stopped and taps waited). Effects collect them, and the beat flash
+    // reads them in a composable of its own.
     // another score opened, or the viewer closed: this score's music stops (its ViewModel stays
     // in memory with the screen, and its player would go on playing)
     DisposableEffect(playbackVm) { onDispose { playbackVm.stop() } }
     // the music heard, read from the audio clock at every frame while it plays: the playback bar
     // glides with it (only the bar is drawn again, nothing is composed again)
     var playQuarters by remember { mutableStateOf<Double?>(null) }
-    LaunchedEffect(playState, cursorNotes) {
+    LaunchedEffect(playState) {
         playQuarters = playbackVm.positionNow()
         if (playState == PlayState.PLAYING) while (true) withFrameNanos { playQuarters = playbackVm.positionNow() }
+        // paused or stopped, the bar goes where the cursor is put (⏮, a long press on a measure)
+        playbackVm.cursor.collect { playQuarters = playbackVm.positionNow() }
     }
 
     // the metronome: its band, its clicks and the page turns it drives (MetronomeViewModel)
@@ -309,7 +326,8 @@ fun PdfViewerScreen(
     val metronomeOn by metronomeVm.running.collectAsState()
     // leaving the score stops its metronome, as it stops its music
     DisposableEffect(metronomeVm) { onDispose { metronomeVm.stop() } }
-    val metronomeTick by metronomeVm.tick.collectAsState()
+    // read only by the band and the flash (see the notes heard above)
+    val metronomeTick = metronomeVm.tick.collectAsState()
     val meterFromScore by metronomeVm.meterFromScore.collectAsState()
 
     // the page edits: undo/redo, the ink and stamps waiting for the DB, the selection
@@ -389,6 +407,55 @@ fun PdfViewerScreen(
     val stampStore: StampStore = marks?.stamps ?: app.stampRepository
     val strokeStore: StrokeStore = marks?.strokes ?: app.strokeRepository
     LaunchedEffect(stampStore, strokeStore) { editor.useStores(stampStore, strokeStore) }
+
+    // prototype: a PDF's music, read into its MusicXML companion (PdfToMusicXml.kt), which ▶ plays
+    // while the PDF stays the page shown. [companionRead] counts the readings: a new one opens it again
+    val companionKey = scoreHash ?: pdfUri.toString()
+    var companionRead by remember { mutableIntStateOf(0) }
+    var companionScore by remember { mutableStateOf<MusicXmlPages?>(null) }
+    // where the companion's notes are on the PDF: the bar is drawn there, the pages turn by them
+    var companionPlaces by remember { mutableStateOf<CompanionPlaces?>(null) }
+    // the reading [companionScore] was opened after
+    var companionOpenedAt by remember { mutableIntStateOf(-1) }
+    // the music of the library's PDFs is read in the background: one of them may be this one
+    // (its own only: another PDF's must not cancel a new reading of this one waiting to open)
+    val readsEnded by remember(companionKey) { PdfMusicReading.finished.filter { it.key == companionKey } }
+        .collectAsState(ReadingEnded(0, null))
+    // ▶ was pressed before the music was read: it is being read, and plays once read
+    var readingMusic by remember { mutableStateOf(false) }
+    var playOnceRead by remember { mutableStateOf(false) }
+    LaunchedEffect(companionKey, companionRead, readsEnded, format) {
+        if (format.isMusicXml) return@LaunchedEffect
+        // a reading of another PDF ended: the companion already open stays
+        if (!companionToOpen(companionScore != null, companionOpenedAt, companionRead, readsEnded, companionKey)) return@LaunchedEffect
+        // the old reading's music goes on: the new one opens once it stops
+        playbackVm.state.first { !companionSwapWaits(companionScore != null, it) }
+        companionOpenedAt = companionRead
+        val opened = PdfCompanion.open(context, companionKey)
+        val former = companionScore
+        companionPlaces = withContext(Dispatchers.IO) { PdfCompanion.places(context, companionKey) }
+        companionScore = opened
+        former?.let { old -> withContext(Dispatchers.IO) { old.close() } }
+        if (opened == null && playOnceRead && !PdfMusicReading.readings.isRunning(companionKey)) {
+            // nothing to play after all: the band leaves its waiting
+            playOnceRead = false
+            readingMusic = false
+        }
+        if (opened != null && playOnceRead) {
+            playOnceRead = false
+            readingMusic = false
+            playbackVm.attach(opened, opened.parts.map { it.id }.toSet(), COMPANION_LOADED)
+            metronomeVm.stop()
+            playbackVm.playPause(emptySet())
+        }
+    }
+    DisposableEffect(companionKey) {
+        onDispose { companionScore?.let { c -> app.applicationScope.launch(Dispatchers.IO) { c.close() } } }
+    }
+    // the score ▶ plays: a MusicXML score, or a PDF's companion
+    val music: MusicXmlPages? = pageSource as? MusicXmlPages ?: companionScore
+    // where that music is drawn: the MusicXML score's layout, or the PDF the companion was read from
+    val places: MusicPlaces? = pageSource as? MusicXmlPages ?: companionPlaces
 
     // the page in view and its neighbours in one query: a turn finds the new page's marks already
     // in hand, so it draws them on its first frame instead of after Room's round trip. The collected
@@ -487,6 +554,57 @@ fun PdfViewerScreen(
     var defaultTextItalic by remember { mutableStateOf(Settings.textItalic(context)) }
     val inkPreview = remember { mutableStateOf<List<Offset>>(emptyList()) }  // preview of the stroke being drawn (px)
     val editScope = rememberCoroutineScope()
+    // prototype: the PDF's music read into its companion (PdfToMusicXml.kt). From the menu the
+    // dialog follows the reading and reports it; from ▶ the band says it reads, then plays
+    var conversion by remember { mutableStateOf<Conversion?>(null) }
+    fun readMusic(fromPlay: Boolean) {
+        val doc = pageSource as? MuPdfDoc ?: return
+        if (readingMusic) return
+        readingMusic = true
+        playOnceRead = fromPlay
+        editScope.launch {
+            if (!fromPlay) conversion = Conversion.Reading(0, doc.pageCount)
+            // the music of this PDF may be being read in the background already: then that reading
+            // is waited for, and it no longer pauses for the user
+            val reading = PdfMusicReading.readings.join(editScope, companionKey) {
+                convertPdfToMusicXml(
+                    context, doc, title, companionKey,
+                    lock = { read -> paper.withRenderLock { read() } },
+                    onProgress = { if (!fromPlay) conversion = it },
+                ).also { PdfMusicReading.ended(companionKey) }
+            }
+            PdfMusicReading.readings.hurry(companionKey)
+            val done = reading.await()
+            readingMusic = false
+            if (!fromPlay) conversion = done
+            when (done) {
+                is Conversion.Done -> companionRead++
+                // no music: the metronome plays instead
+                else -> if (playOnceRead) {
+                    playOnceRead = false
+                    conversion = done
+                }
+            }
+        }
+    }
+    val convertToMusicXml: () -> Unit = { readMusic(fromPlay = false) }
+    // a companion of an older reader is read again at once, quietly: the old one is shown and
+    // plays until the new one opens (the reading's end opens it, as a reading in the background)
+    LaunchedEffect(companionKey, pageSource) {
+        val doc = pageSource as? MuPdfDoc ?: return@LaunchedEffect
+        val stale = withContext(Dispatchers.IO) {
+            readAgainOnOpen(PdfCompanion.file(context, companionKey).isFile, PdfCompanion.isCurrent(context, companionKey))
+        }
+        if (!stale) return@LaunchedEffect
+        PdfMusicReading.readings.join(editScope, companionKey) {
+            convertPdfToMusicXml(
+                context, doc, title, companionKey,
+                lock = { read -> paper.withRenderLock { read() } },
+                onProgress = {},
+            ).also { PdfMusicReading.ended(companionKey) }
+        }
+        PdfMusicReading.readings.hurry(companionKey)
+    }
     // double-tap animation in flight: any new touch cancels it
     var zoomAnimJob by remember { mutableStateOf<Job?>(null) }
 
@@ -535,6 +653,8 @@ fun PdfViewerScreen(
     // while annotating: a mark belongs to the line on its side (MeasureAnchors)
     val musicXmlPages = pageSource as? MusicXmlPages
     val geometryVersion = musicXmlPages?.geometryVersion?.collectAsState()?.value
+    // the bar's way over the pages near this one, worked out before a turn shows them
+    val barPaths = rememberBarPaths(places, playbackVm.currentPlayback, currentPage, pageCount, geometryVersion)
     val lineBoundaries = remember(musicXmlPages, currentPage, geometryVersion) {
         musicXmlPages?.let { pages ->
             pages.geometry(currentPage)?.let { MeasureAnchors.boundaries(MeasureAnchors.slotsOf(it), pages.blankBands(currentPage)) }
@@ -918,7 +1038,11 @@ fun PdfViewerScreen(
             twoUp = twoUpSlots,
         )
         // annotating spaces the lines of music out: room to write, and a clear line between them
-        val spec = screen.spec(scoreLayout, parts, annotating = editing)
+        // the MusicXML view of a PDF is laid out like the PDF: its lines, its pages, its size
+        val look = if (scoreView?.musicXml == true) {
+            withContext(Dispatchers.IO) { PdfCompanion.places(context, companionKey)?.look() }
+        } else null
+        val spec = screen.spec(scoreLayout, parts, annotating = editing, look = look)
         // the other scores get laid out and drawn ahead for this screen too
         withContext(Dispatchers.IO) { MusicXmlPages.rememberScreen(context, screen) }
         try {
@@ -944,12 +1068,19 @@ fun PdfViewerScreen(
     // Playback plays what is loaded: a new transposition, new parts or new lyrics reload the score
     // with new note ids, and stop the music. A new size or a turned screen keeps it playing.
     val shownIds = scoreLayout.partsShown(parts)
-    LaunchedEffect(pageSource, scoreLayout.semitones, shownIds, scoreLayout.lyrics, scoreLayout.keepHiddenLyrics) {
-        playbackVm.attach(
-            pageSource as? MusicXmlPages,
-            shownIds,
-            listOf(scoreLayout.semitones, shownIds, scoreLayout.lyrics, scoreLayout.keepHiddenLyrics),
-        )
+    // A PDF plays its companion, every part of it.
+    LaunchedEffect(pageSource, companionScore, scoreLayout.semitones, shownIds, scoreLayout.lyrics, scoreLayout.keepHiddenLyrics) {
+        val pages = pageSource as? MusicXmlPages
+        val played = companionScore
+        when {
+            pages != null -> playbackVm.attach(
+                pages,
+                shownIds,
+                listOf(scoreLayout.semitones, shownIds, scoreLayout.lyrics, scoreLayout.keepHiddenLyrics),
+            )
+            played != null -> playbackVm.attach(played, played.parts.map { it.id }.toSet(), COMPANION_LOADED)
+            else -> playbackVm.attach(null, emptySet(), COMPANION_LOADED)
+        }
     }
 
     // a page's height in its SVG units, from the page box (null before the first page is read)
@@ -959,14 +1090,17 @@ fun PdfViewerScreen(
     // (HalfSplit), worked out by the paper and read once per picture
     fun halfSplit(): HalfSplit = paper.halfSplit(currentPage, layoutVersion)
 
-    // Whether the notehead [id] is above [fraction] of its page's height (a hidden note counts as at the top).
-    fun above(geo: PageGeometry, id: String, fraction: Float) =
-        pageHeight == null || (geo.head(id)?.y ?: 0f) < pageHeight(geo) * fraction
+    // Whether the line of music of note [id] is all above, or all below, [fraction] of its page's
+    // height (HalfParts: a line the cut goes through is in neither part of a turned half page)
+    fun wholeAbove(geo: PageGeometry, id: String, fraction: Float) =
+        pageHeight?.let { HalfParts.wholeAbove(geo.head(id), it(geo), fraction) } ?: true
+    fun wholeBelow(geo: PageGeometry, id: String, fraction: Float) =
+        pageHeight?.let { HalfParts.wholeBelow(geo.head(id), it(geo), fraction) } ?: false
 
     // The notes on screen, for ▶ (it starts where the eyes are) and for the follow below. A turned
     // half page shows the top of the next page over the bottom of this one.
     fun notesOnScreen(notes: Collection<String>? = null): Set<String> {
-        val pages = pageSource as? MusicXmlPages ?: return emptySet()
+        val pages = places ?: return emptySet()
         fun onPage(index: Int, keep: (PageGeometry, String) -> Boolean = { _, _ -> true }): List<String> {
             val geo = pages.geometry(index) ?: return emptyList()
             return (notes ?: geo.noteIds).filter { it in geo.noteIds && keep(geo, it) }
@@ -975,8 +1109,8 @@ fun PdfViewerScreen(
             branch.showTwoUp -> onPage(currentPage) + onPage(currentPage + 1)
             branch.showHalf && halfTurned -> {
                 val split = halfSplit()
-                onPage(currentPage + 1) { g, id -> above(g, id, split.upper) } +
-                    onPage(currentPage) { g, id -> !above(g, id, split.lower) }
+                onPage(currentPage + 1) { g, id -> wholeAbove(g, id, split.upper) } +
+                    onPage(currentPage) { g, id -> wholeBelow(g, id, split.lower) }
             }
             else -> onPage(currentPage)
         }.toSet()
@@ -994,7 +1128,7 @@ fun PdfViewerScreen(
     // during playback lets the reader look ahead: the follow waits until the music is on screen
     // again (as in the MusicXML prototype).
     suspend fun followMusic(notes: List<String>, ahead: List<String>, byHand: Boolean = true) {
-        val pages = pageSource as? MusicXmlPages ?: return
+        val pages = places ?: return
         if (notes.isEmpty()) return
         val onScreen = notesOnScreen(notes).isNotEmpty()
         if (byHand && onScreen) playbackVm.musicOnScreen()
@@ -1003,18 +1137,22 @@ fun PdfViewerScreen(
         if (target < 0) return
         val looked = ahead.ifEmpty { notes }
         val aheadPage = pages.pageOf(looked.first()).takeIf { it >= 0 } ?: target
-        // below the top of the next page that a turned half page shows
+        // not all within the top of the next page that a turned half page shows (a line of music
+        // the cut goes through is not: the whole page shows before the music reaches it)
         val upper = halfSplit().upper
         val aheadInLowerPart = pages.geometry(aheadPage)?.let { geo ->
             val heads = looked.filter { geo.head(it) != null }
-            heads.isNotEmpty() && heads.none { above(geo, it, upper) }
+            heads.isNotEmpty() && heads.none { wholeAbove(geo, it, upper) }
         } ?: false
         val f = branch.follow(target, aheadInLowerPart, onScreen, aheadPage)
         currentPage = f.page
         halfTurned = f.halfTurned
     }
 
-    LaunchedEffect(cursorNotes) { followMusic(cursorNotes, aheadNotes) }
+    // the latest of this screen's state for every note (the effect itself is started once)
+    val onNotesHeard by rememberUpdatedState<suspend (List<String>) -> Unit> { followMusic(it, playbackVm.ahead.value) }
+    LaunchedEffect(playbackVm) { playbackVm.cursor.collectLatest { onNotesHeard(it) } }
+    LaunchedEffect(playbackVm) { playbackVm.shown.requests.collectLatest { onNotesHeard(it) } }
 
     // a MusicXML score: the metronome keeps the tempo of playback and the score's time signature
     val scoreInfo = (pageSource as? MusicXmlPages)?.info
@@ -1045,8 +1183,42 @@ fun PdfViewerScreen(
     // What a key of the keyboard or the pedal does (Settings › Keyboard and pedals): the same as the
     // button of the bar or the band. An action that has no meaning here (playback on a PDF score)
     // does nothing.
+    // ▶ / ⏸: the music, a MusicXML score's or a PDF's companion. A PDF whose music is not read yet
+    // has it read first, then played; one in which none was found has the metronome instead
+    // A long press on the music ([p]: 0..1 of the page under the finger, the next page right of 1
+    // when two are shown): the music plays from the measure there (maintainer, 2026-11-20)
+    fun playFromPress(p: Offset) {
+        val pages = places ?: return
+        val (index, x) = if (branch.showTwoUp && p.x > 1f) currentPage + 1 to p.x - 1f else currentPage to p.x
+        val geo = pages.geometry(index) ?: return
+        editScope.launch {
+            val onsets = (playbackVm.currentPlayback ?: playbackVm.music())?.onsets ?: return@launch
+            val at = measureStartAt(geo, x * geo.width, p.y * geo.height, onsets) ?: return@launch
+            metronomeVm.stop()
+            playbackVm.playFromMeasure(at)
+        }
+    }
+
+    fun playPause() {
+        val pdf = pageSource is MuPdfDoc
+        when (playAction(music != null, format.isMusicXml, pdf, pdf && PdfCompanion.file(context, companionKey).isFile, pdf && PdfCompanion.hasNoMusic(context, companionKey))) {
+            PlayAction.PLAY -> {
+                metronomeVm.stop()
+                playbackVm.playPause(notesOnScreen())
+            }
+            PlayAction.NOTHING -> Unit
+            // the companion is opening: it plays once open (the band says the music is being prepared)
+            PlayAction.WAIT_FOR_COMPANION -> {
+                playOnceRead = true
+                readingMusic = true
+            }
+            PlayAction.READ -> readMusic(fromPlay = true)
+            PlayAction.METRONOME -> startStopMetronome()
+        }
+    }
+
     fun runKeyAction(action: KeyAction) {
-        val writtenBpm = (pageSource as? MusicXmlPages)?.info?.tempo ?: DEFAULT_BPM
+        val writtenBpm = music?.info?.tempo ?: DEFAULT_BPM
         when (action) {
             KeyAction.PREV_PAGE -> applyPrev()
             KeyAction.NEXT_PAGE -> applyNext()
@@ -1058,18 +1230,15 @@ fun PdfViewerScreen(
                 currentPage = (pageCount - 1).coerceAtLeast(0)
                 halfTurned = false
             }
-            KeyAction.PLAY_PAUSE -> if (format.isMusicXml) {
-                metronomeVm.stop()
-                playbackVm.playPause(notesOnScreen())
-            }
-            KeyAction.RESTART -> if (format.isMusicXml) playbackVm.restart()
-            KeyAction.LOOP -> if (format.isMusicXml) playbackVm.toggleLoop()
-            KeyAction.METRONOME -> when (metronomeKey(format.isMusicXml)) {
+            KeyAction.PLAY_PAUSE -> playPause()
+            KeyAction.RESTART -> if (music != null) playbackVm.restart()
+            KeyAction.LOOP -> if (music != null) playbackVm.toggleLoop()
+            KeyAction.METRONOME -> when (metronomeKey(music != null)) {
                 MetronomeKey.TOGGLE_CLICKS -> playbackVm.toggleClicks()
                 MetronomeKey.START_STOP -> startStopMetronome()
             }
             KeyAction.TAP_TEMPO -> metronomeVm.tap()?.let { bpm ->
-                if (format.isMusicXml) playbackVm.setTempo(factorOf(bpm, writtenBpm))
+                if (music != null) playbackVm.setTempo(factorOf(bpm, writtenBpm))
             }
             KeyAction.SHOW_BAR -> if (!editing) navVisible = !navVisible
             // in, or out keeping what was drawn, as ✓
@@ -1080,18 +1249,18 @@ fun PdfViewerScreen(
     // The pages turn with the metronome: a MusicXML score knows its bars, a PDF score has the
     // bars of each page counted by the user (BarPages). Only forward: a page turned back by hand
     // stays until the metronome gets past it. pageCount: a score laid out again changes the bars.
-    LaunchedEffect(metronomeTick, pageCount) {
-        val bar = metronomeVm.barHeard(metronomeTick) ?: return@LaunchedEffect
-        if (!metronome.autoTurn) return@LaunchedEffect
+    suspend fun turnWithMetronome(tick: Tick?) {
+        val bar = metronomeVm.barHeard(tick) ?: return
+        if (!metronome.autoTurn) return
         val ahead = bar + metronome.turnAhead
         if (format.isMusicXml) {
-            val music = metronomeMusic ?: return@LaunchedEffect
-            val notes = music.notesOfBar(bar) ?: return@LaunchedEffect
+            val music = metronomeMusic ?: return
+            val notes = music.notesOfBar(bar) ?: return
             followMusic(notes, music.notesOfBar(ahead) ?: notes, byHand = false)
-            return@LaunchedEffect
+            return
         }
         val pages = BarPages(metronome.barCounts, pageCount)
-        if (!pages.known) return@LaunchedEffect
+        if (!pages.known) return
         val target = pages.pageOf(bar)
         val aheadPage = pages.pageOf(ahead)
         val onScreen = target == currentPage || (spread && target == currentPage + 1)
@@ -1101,6 +1270,9 @@ fun PdfViewerScreen(
             halfTurned = f.halfTurned
         }
     }
+    // the latest of this screen's state for every tick (the effect itself is started once)
+    val onMetronomeTick by rememberUpdatedState<suspend (Tick?) -> Unit> { turnWithMetronome(it) }
+    LaunchedEffect(metronomeVm, pageCount) { metronomeVm.tick.collectLatest { onMetronomeTick(it) } }
 
     // The paper's draws: the zoom step, the page on screen, the neighbours drawn ahead and the cut
     // of a half page (PageRender.kt)
@@ -1258,6 +1430,7 @@ fun PdfViewerScreen(
                             else -> navVisible = !navVisible
                         }
                     },
+                    onLongPress = { p -> playFromPress(p) },
                     onPageTouched = { pageTouched = it },
                     onLoupeAnchor = { loupeAnchor = it },
                     onLoupe = { loupeAt = it },
@@ -1392,7 +1565,8 @@ fun PdfViewerScreen(
                     offsetY = { zoom.transform.offset.y },
                     invert = invert,
                     pageSource = pageSource,
-                    playback = playbackVm.currentPlayback,
+                    places = places,
+                    barPaths = barPaths,
                     playQuarters = { playQuarters },
                     halfCut = paper.halfCut,
                     layoutVersion = layoutVersion,
@@ -1492,9 +1666,9 @@ fun PdfViewerScreen(
         if (metronomeOn && metronome.mode != MetronomeMode.SOUND) BeatFlash(metronomeTick)
         // and over the music, while the metronome is switched on in the playback band; with it off,
         // the count-in is still seen
-        val countingIn = (playTick?.bar ?: 0) < 0
-        val flashOverMusic = if (playClicking) metronome.mode != MetronomeMode.SOUND else countingIn
-        if (playState == PlayState.PLAYING && flashOverMusic) BeatFlash(playTick)
+        if (playState == PlayState.PLAYING) {
+            MusicBeatFlash(playbackVm.tick, playClicking, onClicks = metronome.mode != MetronomeMode.SOUND)
+        }
 
         // the loupe goes last: with a finger aiming a stamp the bars step aside, so it has the whole
         // page to read (it is drawn under them: they would cover the circle at the top).
@@ -1540,6 +1714,7 @@ fun PdfViewerScreen(
                         pageLabel = pageLabel,
                         setlistPlace = setlistPlace,
                         isMusicXml = format.isMusicXml,
+                        playable = music != null,
                         annotatable = editEntryShown(editing, sheetId != null),
                         open = open,
                         onSelect = { item ->
@@ -1548,6 +1723,7 @@ fun PdfViewerScreen(
                                 openMenuEntry(
                                     item, menu, editing,
                                     onOpenLibrary, onOpenSetlist, onOpenPreferences, { toggleEditing() }, { navVisible = true },
+                                    convertToMusicXml,
                                 )
                             }
                         },
@@ -1725,16 +1901,17 @@ fun PdfViewerScreen(
                     playbackVm = playbackVm,
                     metronome = metronome,
                     metronomeOn = metronomeOn,
+                    // a State, read inside the band: a tick composes the band again, not this screen
                     metronomeTick = metronomeTick,
-                    pageSource = pageSource,
+                    music = music,
+                    readingMusic = readingMusic,
                     pageCount = pageCount,
                     currentPage = currentPage,
-                    format = format,
                     playState = playState,
                     loop = loop,
                     tempoFactor = tempoFactor,
                     playbackFailed = playbackFailed,
-                    onStartStop = { startStopMetronome() },
+                    onStartStop = { playPause() },
                     onJump = {
                         playbackVm.pageTurnedByHand()
                         currentPage = it
@@ -1750,6 +1927,7 @@ fun PdfViewerScreen(
         // the menu and its panels, over everything: one at a time (ViewerMenuViewModel), the panels
         // under the bar at the top while it shows
         val panelTop = with(density) { if (navVisible) (bars.getTop(density) + TITLE_BAR_ROOM.roundToPx()).toDp() else 0.dp }
+        conversion?.let { state -> ConversionDialog(state) { conversion = null } }
         ViewerOverlays(
             surface = surface,
             menu = menu,
@@ -1781,10 +1959,12 @@ fun PdfViewerScreen(
                 }
             },
             onShowChrome = { navVisible = true },
+            onConvertToMusicXml = convertToMusicXml,
             metronomeVm = metronomeVm,
             playbackVm = playbackVm,
             metronome = metronome,
             pageSource = pageSource,
+            music = music,
             pageCount = pageCount,
             currentPage = currentPage,
             onJumpPage = {
@@ -1794,6 +1974,7 @@ fun PdfViewerScreen(
             isLandscape = isLandscape,
             meterFromScore = meterFromScore,
             parts = parts,
+            view = scoreView,
             heardPicked = heardPicked,
             shownIds = shownIds,
             scoreLayout = scoreLayout,

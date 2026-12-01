@@ -1,5 +1,6 @@
 package com.musigatto.fosscore.ui.viewer
 
+import com.musigatto.fosscore.musicxml.PageGeometry
 import kotlin.math.abs
 
 // Where a turned half page may cut, as fractions of the page height from its top: between these
@@ -62,8 +63,10 @@ data class PageFlow(
         showHalf -> when {
             !halfTurned && ahead > page && target in page..page + 1 && page + 1 < pageCount -> copy(halfTurned = true)
             halfTurned && target == page + 1 && (ahead > page + 1 || aheadInLowerPart) -> copy(page = target, halfTurned = false)
-            // turned, the music at the end of this page or at the top of the next: both on screen
-            halfTurned && target in page..page + 1 -> this
+            // turned, the music at the end of this page or at the top of the next: both on screen.
+            // Not the top of this page, which the next one covers: a jump back there (56 -> 25 in
+            // Savoir aimer) shows the whole page.
+            halfTurned && (target == page + 1 || (target == page && onScreen)) -> this
             onScreen -> this
             else -> copy(page = target, halfTurned = false)
         }
@@ -185,4 +188,19 @@ fun turnPrev(flow: PageFlow, hasPreviousScore: Boolean): Turn = when {
     flow.canPrev -> Turn.ToPage(flow.prev())
     hasPreviousScore -> Turn.ToOtherScore
     else -> Turn.Stay
+}
+
+/**
+ * Which part of a turned half page a note is shown in, by its line of music (its system), not
+ * its head: a system the cut goes through shows half on each part, so its notes are in neither,
+ * and the page turns before the music reaches it.
+ */
+internal object HalfParts {
+    /** Whether the system of [head] is all above [fraction] of a page [pageHeight] high (a hidden note, no head, is at the top). */
+    fun wholeAbove(head: PageGeometry.Head?, pageHeight: Float, fraction: Float): Boolean =
+        head == null || head.bottom < pageHeight * fraction
+
+    /** Whether the system of [head] is all below [fraction] of a page [pageHeight] high. */
+    fun wholeBelow(head: PageGeometry.Head?, pageHeight: Float, fraction: Float): Boolean =
+        head != null && head.top >= pageHeight * fraction
 }

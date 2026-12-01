@@ -36,6 +36,7 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import com.musigatto.fosscore.R
 import com.musigatto.fosscore.metronome.Tick
+import com.musigatto.fosscore.musicxml.Onset
 import com.musigatto.fosscore.musicxml.PageGeometry
 import com.musigatto.fosscore.musicxml.Part
 import com.musigatto.fosscore.musicxml.Playback
@@ -46,6 +47,10 @@ import kotlin.math.max
 internal const val ICON_PLAY = "M8,5v14l11,-7z"
 internal const val ICON_PAUSE = "M6,19h4V5H6v14zM14,5v14h4V5h-4z"
 private const val ICON_TO_START = "M6,6h2v12H6zM9.5,12l8.5,6V6z"
+
+// score positions come from floating-point sums of durations
+private const val EPSILON = 1e-6
+
 // Material "tune": the playback options
 internal const val ICON_OPTIONS = "M3,17v2h6v-2H3zM3,5v2h10V5H3zM13,21v-2h8v-2h-8v-2h-2v6h2zM7,9v2H3v2h4v2h2V9H7zM21,13v-2H11v2h10zM15,9h2V7h4V5h-4V3h-2v6z"
 private const val ICON_LOOP =
@@ -281,53 +286,6 @@ fun PlaybackOptionsOverlay(
                 }
             }
         }
-    }
-}
-
-/**
- * Where the playback bar is on a page: [x], and the [top] and [bottom] lines of the line of music
- * it crosses, with its staff [space]. SVG units.
- */
-class BarSpot(val x: Float, val top: Float, val bottom: Float, val space: Float, internal val lineEnd: Float = x)
-
-/**
- * The way the playback bar goes over one page laid out as [geometry]: through the notes of each
- * onset of [playback] on the page, gliding from one to the next at the speed of the music, and
- * to the end of the line after the last notes of a line. An onset of hidden notes alone (the
- * line of lyrics kept for a part not shown) has nothing to point at: the bar glides past it.
- */
-class BarPath(private val playback: Playback, private val geometry: PageGeometry) {
-    /** The page's width in SVG units. */
-    val width: Float get() = geometry.width
-
-    private val onsets = playback.onsets
-    // whether each onset is on this page (hidden notes included), and where its notes are drawn
-    private val onPage = BooleanArray(onsets.size) { i -> onsets[i].notes.any { it in geometry.noteIds } }
-    private val spots = Array(onsets.size) { i ->
-        onsets[i].notes.mapNotNull { geometry.head(it) }.takeIf { it.isNotEmpty() }?.let { heads ->
-            BarSpot(heads.minOf { it.x }, heads.first().top, heads.first().bottom, heads.first().space, heads.first().lineEnd)
-        }
-    }
-
-    /** Where the bar is with the music at [quarters]; null when the music is not on this page. */
-    fun at(quarters: Double): BarSpot? {
-        var i = playback.onsetIndexAt(quarters)
-        if (i < 0 || !onPage[i]) return null
-        // back to the last notes drawn, past onsets of hidden notes
-        while (i >= 0 && onPage[i] && spots[i] == null) i--
-        if (i < 0 || !onPage[i]) return null
-        val here = spots[i] ?: return null
-        // on to the next notes drawn on this page, or to where the music leaves it
-        var j = i + 1
-        while (j < onsets.size && onPage[j] && spots[j] == null) j++
-        val to = onsets.getOrNull(j)?.quarters ?: return here
-        val there = if (onPage[j]) spots[j] else null
-        val from = onsets[i].quarters
-        // the next notes further on the same line, else the end of the line (a new line, a
-        // repeat going back, another page)
-        val toX = if (there != null && there.top == here.top && there.x >= here.x) there.x else max(here.x, here.lineEnd)
-        val f = if (to > from) ((quarters - from) / (to - from)).toFloat().coerceIn(0f, 1f) else 0f
-        return BarSpot(here.x + (toX - here.x) * f, here.top, here.bottom, here.space)
     }
 }
 

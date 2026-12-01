@@ -1,5 +1,8 @@
 package com.musigatto.fosscore.sound
 
+import com.musigatto.fosscore.musicxml.Hold
+import kotlin.math.roundToInt
+
 /**
  * A standard MIDI file read for the live player: its channel events in time order, placed in
  * quarter notes (the score's own time, whatever the tempo), and its tempo changes. The player
@@ -32,6 +35,23 @@ class MidiSong private constructor(
         return if (tempoAt.isEmpty()) DEFAULT_TEMPO else tempoMicros[i]
     }
 
+    /**
+     * This song slowed down over [holds], the fermatas, each [stretch] times (a function of its
+     * length in quarter notes): every voice holds together, and the music goes on at its own
+     * tempo after them.
+     */
+    fun holding(holds: List<Hold>, stretch: (Double) -> Double = ::fermataStretch): MidiSong {
+        if (holds.isEmpty()) return this
+        val points = (tempoAt.toList() + holds.flatMap { listOf(it.from, it.to) })
+            .filter { it >= 0.0 }.distinct().sorted()
+        val micros = points.map { q ->
+            val written = microsPerQuarter(q)
+            val hold = holds.firstOrNull { q >= it.from - EPSILON && q < it.to - EPSILON }
+            if (hold != null) (written * stretch(hold.to - hold.from)).roundToInt() else written
+        }
+        return MidiSong(events, points.toDoubleArray(), micros.toIntArray(), length, trackChannels)
+    }
+
     /** Where the next tempo change after [quarters] is, or null. */
     fun nextTempoChange(quarters: Double): Double? = tempoAt.firstOrNull { it > quarters + 1e-9 }
 
@@ -52,9 +72,22 @@ class MidiSong private constructor(
         const val CONTROL = 0xB0
         const val PROGRAM = 0xC0
 
+        /**
+         * How many times longer a fermata of [quarters] lasts: half as long again, and at least a
+         * quarter note longer, so that a short note held is heard held (maintainer, 2026-11-25:
+         * the sixteenths held were not heard, the whole notes held twice too long).
+         */
+        fun fermataStretch(quarters: Double): Double =
+            if (quarters <= 0.0) 1.0 else maxOf(FERMATA_MORE, (quarters + FERMATA_AT_LEAST) / quarters)
+
+        private const val FERMATA_MORE = 1.5
+        private const val FERMATA_AT_LEAST = 1.0
+
         // MIDI's own default: ♩ = 120
         private const val DEFAULT_TEMPO = 500_000
         private const val TEMPO = 0x51
+        // positions in quarter notes come from sums of durations
+        private const val EPSILON = 1e-9
 
         /** Reads [midi]; an empty song when it is not a MIDI file timed in quarter notes. */
         fun read(midi: ByteArray): MidiSong {

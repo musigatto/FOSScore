@@ -92,6 +92,13 @@ class RenderedPage(val bitmap: Bitmap, val geometry: PageGeometry, val svg: Stri
  * Pages are drawn by MuPDF. If the app also uses MuPDF from other threads and needs its calls
  * serialized, pass the same lock as [rasterLock].
  */
+/**
+ * The version of the music kept in the cache (MIDI, timing map, the names of the notes played):
+ * bumped when it is made differently, so the old files are not used. The pages kept of a layout
+ * follow it, so that they name their notes as the music does.
+ */
+const val MUSIC_CACHE_VERSION = 10
+
 class ScoreEngine(
     context: Context,
     private val rasterLock: Any = Any(),
@@ -114,9 +121,8 @@ class ScoreEngine(
     private var display: Verovio? = null
     private var loadedFor: Any? = null
     private var laidOut: LayoutSpec? = null
-    // when notes start in the score shown, and which: the cursor and the page turns
-    private var onsets: Pair<List<Onset>, List<Double>>? = null
-    private var onsetsFor: Any? = null
+    // what a score played but not laid out is played as ([playWithoutLayout])
+    @Volatile private var playSpec: LayoutSpec? = null
 
     // Set by [openLater].
     @Volatile private var cacheDir: File? = null
@@ -124,7 +130,11 @@ class ScoreEngine(
     @Volatile private var parsed: Deferred<MusicXmlScore>? = null
     // the MIDI of every part at the written tempo, not transposed: the tempo, the transposition
     // and the parts heard are then rewritten in it (MidiEdit), without Verovio
-    @Volatile private var music: Deferred<ByteArray>? = null
+    // (in the order it is played: Unfold), with when its notes start
+    @Volatile private var music: Deferred<Music>? = null
+
+    // the music played: its MIDI, when which notes start ([Playback.onsetsOf]) and its measures
+    private class Music(val midi: ByteArray, val onsets: List<Onset>, val bars: List<Double>, val holds: List<Hold>)
 
     private var resourcePath: String? = null
 
@@ -158,7 +168,6 @@ class ScoreEngine(
         executor.execute {
             loadedFor = null
             laidOut = null
-            onsets = null
             busy.decrementAndGet()
         }
         val doc = scope.async(soundDispatcher) {
@@ -170,15 +179,17 @@ class ScoreEngine(
         }
         parsed = doc
         music = scope.async(soundDispatcher) {
-            val cache = cacheDir?.let { File(it, "music.$CACHE_VERSION.mid") }
-            if (cache?.isFile != true) {
+            val cache = cacheDir?.let { File(it, "music.$CACHE_VERSION-$SOUND_VERSION.mid") }
+            val timemap = cacheDir?.let { File(it, "timemap.$CACHE_VERSION-$SOUND_VERSION.json") }
+            val holds = cacheDir?.let { File(it, "holds.$CACHE_VERSION-$SOUND_VERSION.json") }
+            if (cache?.isFile != true || timemap?.isFile != true || holds?.isFile != true) {
                 var waited = 0L
                 while ((!drawn || busy.get() > 0) && waited < MAX_SOUND_WAIT_MS) {
                     delay(IDLE_POLL_MS)
                     waited += IDLE_POLL_MS
                 }
             }
-            musicOf(doc.await(), cache)
+            musicOf(doc.await(), cache, timemap, holds)
         }
     }
 
@@ -247,9 +258,10 @@ class ScoreEngine(
      */
     suspend fun playback(sound: SoundSpec): Playback? {
         val made = music ?: return null
-        val (notes, spec) = run { laidOut?.let { onsets() to it } } ?: return null
+        val spec = run { laidOut } ?: playSpec ?: return null
         val doc = score()
-        val midi = made.await()
+        val played = made.await()
+        val midi = played.midi
         val heard = (sound.audible ?: spec.parts).ifEmpty { doc.parts.map { it.id }.toSet() }
         // staff n plays on MIDI track n
         val silent = mutableSetOf<Int>()
@@ -265,20 +277,37 @@ class ScoreEngine(
             }
         }
         val tempo = sound.tempo.coerceIn(VerovioOptions.MIN_TEMPO, VerovioOptions.MAX_TEMPO)
+        // the same sound of the same music: the playback made last (its MIDI edited again took
+        // 40 to 110 ms of each ▶ on the Tab 3)
+        val key = listOf(sound, spec, played, doc)
+        lastPlayback?.takeIf { it.first == key }?.let { return it.second }
         return withContext(Dispatchers.Default) {
-            Playback.of(MidiEdit.edit(midi, tempo, silent, spec.semitones, programs), notes.first, notes.second, partTracks)
-        }
+            Playback.of(MidiEdit.edit(midi, tempo, silent, spec.semitones, programs), played.onsets, played.bars, partTracks, played.holds)
+        }.also { lastPlayback = key to it }
     }
 
+    @Volatile
+    private var lastPlayback: Pair<List<Any>, Playback>? = null
+
     /**
-     * Gets playback ready ahead of the first ▶: waits for the music, then finds the onsets of the
-     * score shown once the pages are drawn (they take the engine thread for a second or so on a
-     * slow tablet). A failure is left for [playback] to report.
+     * Plays the score as [spec] (its transposition and parts) without laying it out: the music and
+     * when its notes start do not depend on the layout. For a score played but never shown (a
+     * PDF's companion), whose layout took seconds.
+     */
+    fun playWithoutLayout(spec: LayoutSpec) {
+        playSpec = spec
+    }
+
+    // what is loaded for [spec] (not its page size): the name of what is kept of it
+    private fun loadName(spec: LayoutSpec) =
+        "${spec.semitones}-${spec.parts.sorted().joinToString(",").hashCode()}-${spec.lyrics}-${spec.hiddenLyrics}.$CACHE_VERSION"
+
+    /**
+     * Gets playback ready ahead of the first ▶: waits for the music and when its notes start. A
+     * failure is left for [playback] to report.
      */
     suspend fun preparePlayback() {
         runCatching { music?.await() }
-        while (busy.get() > 0) delay(IDLE_POLL_MS)
-        run { runCatching { onsets() } }
     }
 
     /**
@@ -301,8 +330,7 @@ class ScoreEngine(
     // transposed. Kept in the cache: making it reads the file, prepares the score, and, when the
     // MEI needs fixing, loads it once more (seconds on a slow tablet).
     private fun textToLayOut(t: Verovio, spec: LayoutSpec): Pair<String, Boolean> {
-        val name = "layout-${spec.semitones}-${spec.parts.sorted().joinToString(",").hashCode()}-" +
-            "${spec.lyrics}-${spec.hiddenLyrics}.$CACHE_VERSION"
+        val name = "layout-${loadName(spec)}"
         val mei = cacheDir?.let { File(it, "$name.mei") }
         val xml = cacheDir?.let { File(it, "$name.xml") }
         mei?.takeIf { it.isFile }?.let { file -> runCatching { return file.readText() to true } }
@@ -326,30 +354,36 @@ class ScoreEngine(
         return made
     }
 
-    // On the sound thread: the MIDI of every part at the written tempo, from [cache] when it was
-    // made before, otherwise from a clean copy of the score, laid out as cheaply as possible.
-    private fun musicOf(doc: MusicXmlScore, cache: File?): ByteArray {
-        cache?.takeIf { it.isFile }?.let { file -> runCatching { return file.readBytes() } }
+    // On the sound thread: the MIDI of every part at the written tempo and its timing map, from
+    // [cache] and [timemapCache] when they were made before, otherwise from a clean copy of the
+    // score in the order it is played (Unfold: Verovio's own expansion missed endings of several
+    // passes and jumps), laid out as cheaply as possible. The notes keep their ids (MusicXmlScore
+    // names them), so the cursor finds them on the pages drawn.
+    private fun musicOf(doc: MusicXmlScore, cache: File?, timemapCache: File?, holdsCache: File?): Music {
+        runCatching {
+            if (cache?.isFile == true && timemapCache?.isFile == true && holdsCache?.isFile == true) {
+                val timemap = timemapCache.readText()
+                return Music(cache.readBytes(), Playback.onsetsOf(timemap), Playback.barsOf(timemap), Playback.holdsFromJson(holdsCache.readText()))
+            }
+        }
         val t = Verovio(resources())
         try {
             t.setOptions(VerovioOptions.unpaged(0).toString())
-            load(t, synchronized(doc) { doc.prepare() })
+            val prepared = synchronized(doc) { doc.prepare(played = true) }
+            val unrolled = runCatching { Unfold.unrolled(prepared) }.getOrNull()
+            load(t, unrolled?.first ?: prepared)
             val midi = Base64.decode(t.renderMidi(), Base64.DEFAULT)
+            val timemap = t.renderTimemap()
+            val bars = Playback.barsOf(timemap)
+            // the fermatas where they are played: the score's own order when it could not be unrolled
+            val order = unrolled?.second ?: bars.indices.toList()
+            val holds = Playback.holdsOf(order, bars, synchronized(doc) { doc.fermatas })
             cache?.let { keep(it, midi) }
-            return midi
+            timemapCache?.let { keep(it, timemap.toByteArray()) }
+            holdsCache?.let { keep(it, Playback.holdsJson(holds).toByteArray()) }
+            return Music(midi, Playback.onsetsOf(timemap), bars, holds)
         } finally {
             t.close()
-        }
-    }
-
-    // On the engine thread: the onsets and the measures of the score shown.
-    private fun onsets(): Pair<List<Onset>, List<Double>> {
-        onsets?.takeIf { onsetsFor == loadedFor }?.let { return it }
-        if (laidOut == null) throw MusicXmlException("not laid out")
-        val timemap = toolkit().renderTimemap()
-        return (Playback.onsetsOf(timemap) to Playback.barsOf(timemap)).also {
-            onsets = it
-            onsetsFor = loadedFor
         }
     }
 
@@ -407,6 +441,10 @@ class ScoreEngine(
         const val MAX_SOUND_WAIT_MS = 15_000L
 
         // bumped when what is kept in the cache is made differently, so the old files are not used
-        const val CACHE_VERSION = 2
+        const val CACHE_VERSION = MUSIC_CACHE_VERSION
+        // the music kept in the cache (MIDI, timing, fermatas): staccatos played made it 2,
+        // shorter staccatos, fermatas held by their length and repeats to each forward repeat 3;
+        // a new one makes the music again, not the pages
+        private const val SOUND_VERSION = 3
     }
 }

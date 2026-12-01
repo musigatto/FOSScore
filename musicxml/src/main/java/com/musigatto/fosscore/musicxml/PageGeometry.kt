@@ -17,12 +17,19 @@ class PageGeometry private constructor(
     val height: Float = 0f,
     /** The measures of the page, in reading order. */
     val measures: List<Measure> = emptyList(),
+    private val noteRanks: Map<String, Int> = emptyMap(),
 ) {
     /**
-     * Notehead centre ([x], [y]), the vertical extent of its system and the staff [space], and
-     * where the system's staves end on the right ([lineEnd]).
+     * The rank of the measure the note with this id is drawn in (see [Measure.rank]), hidden notes
+     * included; null when not known (a PDF read, a note not on this page).
      */
-    class Head(val x: Float, val y: Float, val top: Float, val bottom: Float, val space: Float, val lineEnd: Float = x)
+    fun measureRank(id: String): Int? = noteRanks[id]
+
+    /**
+     * Notehead centre ([x], [y]), the vertical extent of its system and the staff [space], and
+     * where the system's staves end on the right ([lineEnd]) and where its measure ends ([measureEnd]).
+     */
+    class Head(val x: Float, val y: Float, val top: Float, val bottom: Float, val space: Float, val lineEnd: Float = x, val measureEnd: Float = lineEnd)
 
     /**
      * A measure: its number as the file writes it ([n], "" without one, free text such as "12a"
@@ -75,6 +82,13 @@ class PageGeometry private constructor(
         fun measureId(rank: Int): String = "$MEASURE_ID$rank"
 
         /**
+         * A page [width] × [height] units whose notes were placed by another than Verovio (a PDF
+         * whose music was read): its visible noteheads by id. It has no measures.
+         */
+        fun of(width: Float, height: Float, heads: Map<String, Head>): PageGeometry =
+            PageGeometry(heads.keys, heads, width, height)
+
+        /**
          * Parses the SVG as Verovio wrote it, with `svgFormatRaw` (one line, before the MuPDF fixes).
          */
         fun parse(svg: String): PageGeometry {
@@ -99,9 +113,18 @@ class PageGeometry private constructor(
                 System(start, (ys.minOrNull() ?: 0f) + my, (ys.maxOrNull() ?: 0f) + my, space, (right ?: 0f) + mx)
             }
 
+            // where each measure starts in the SVG, and where its staff lines end on the right
+            val measureRights = MEASURE.findAll(svg).toList().let { starts ->
+                starts.mapIndexed { i, m ->
+                    val end = starts.getOrNull(i + 1)?.range?.first ?: svg.length
+                    m.range.first to STAFF_LINES.findAll(svg.substring(m.range.last, end))
+                        .flatMap { s -> LINE_END.findAll(s.groupValues[2]).map { it.groupValues[1].toFloat() + mx } }.maxOrNull()
+                }
+            }
             // an invisible note (a line of lyrics, a hidden voice) gets no cursor: it is not drawn
             val heads = HEAD.findAll(svg).filterNot { "visibility=\"hidden\"" in it.value }.associate { m ->
                 val system = systems.lastOrNull { it.start < m.range.first }
+                val measureEnd = measureRights.lastOrNull { it.first < m.range.first }?.second
                 val space = system?.space ?: DEFAULT_SPACE
                 // The notehead glyph starts at x and is about 1.2 staff spaces wide.
                 m.groupValues[1] to Head(
@@ -111,6 +134,7 @@ class PageGeometry private constructor(
                     system?.bottom ?: 0f,
                     space,
                     system?.right ?: 0f,
+                    measureEnd ?: system?.right ?: 0f,
                 )
             }
             // Verovio draws the staff lines measure by measure: their ends are the measure's ends
@@ -141,7 +165,15 @@ class PageGeometry private constructor(
                 val rank = m.groupValues[1].takeIf { it.startsWith(MEASURE_ID) }?.removePrefix(MEASURE_ID)?.toIntOrNull()
                 Measure(m.groupValues[2], staves, rank)
             }.filter { it.staves.isNotEmpty() }
-            return PageGeometry(NOTE.findAll(svg).map { it.groupValues[1] }.toSet(), heads, innerWidth, innerHeight, measures)
+            // the measure each note is drawn in: the last measure started before it
+            val measureRanks = MEASURE.findAll(svg).map { m ->
+                m.range.first to m.groupValues[1].takeIf { it.startsWith(MEASURE_ID) }?.removePrefix(MEASURE_ID)?.toIntOrNull()
+            }.toList()
+            val notes = NOTE.findAll(svg).toList()
+            val noteRanks = notes.mapNotNull { n ->
+                measureRanks.lastOrNull { it.first < n.range.first }?.second?.let { n.groupValues[1] to it }
+            }.toMap()
+            return PageGeometry(notes.map { it.groupValues[1] }.toSet(), heads, innerWidth, innerHeight, measures, noteRanks)
         }
     }
 }

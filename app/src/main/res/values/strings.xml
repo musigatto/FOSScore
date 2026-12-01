@@ -155,6 +155,11 @@
     <string name="menu_settings">Settings</string>
     <string name="menu_hint_soon">Coming soon</string>
     <string name="menu_hint_musicxml_only">MusicXML scores only</string>
+    <string name="menu_hint_after_reading">Once the music of the PDF is read</string>
+    <string name="view_section_label">View</string>
+    <string name="view_pdf">PDF</string>
+    <string name="view_musicxml">MusicXML, the music read from the PDF</string>
+    <string name="view_layout_note">The layout settings apply to the MusicXML view.</string>
     <string name="menu_hint_not_on_musicxml">Not on MusicXML scores yet</string>
     <string name="transposition_section_label">Transposition</string>
     <string name="transpose_label">Semitones</string>
@@ -276,6 +281,9 @@
     <string name="prefs_midi">MIDI</string>
     <string name="prefs_midi_summary">Sound banks for playback</string>
     <string name="sound_banks_hint">SoundFont banks (SF2 or SF3) give playback its instruments. The default bank plays every part that has no sound of its own. A bank in SF3 is prepared once when it is added (a few minutes on an old tablet), by itself: it can be chosen once its sounds are ready, and they then play at once.</string>
+    <string name="sound_offset">Sound offset</string>
+    <string name="sound_offset_hint">The playback bar follows the sound: the delay of the output (a Bluetooth speaker, for one) is taken into account by itself. If the bar is still ahead of the sound or behind it, move it here.</string>
+    <string name="sound_offset_value">%1$d ms</string>
     <string name="sound_bank_default">Default bank</string>
     <string name="sound_bank_built_in">Comes with the app</string>
     <string name="sound_bank_add">Add a sound bank…</string>
@@ -458,4 +466,16 @@
         <item quantity="one">%1$d score</item>
         <item quantity="other">%1$d scores</item>
     </plurals>
+    <!-- Prototype: a vector PDF score read into MusicXML (:pdfscore) -->
+    <string name="menu_to_musicxml">Read the music (prototype)</string>
+    <string name="pdf_to_musicxml_title">Read the music (prototype)</string>
+    <string name="pdf_to_musicxml_reading">Reading page %1$d of %2$d…</string>
+    <string name="pdf_to_musicxml_recognising">Reading the music and writing MusicXML…</string>
+    <string name="pdf_to_musicxml_report">%1$d pages, %2$d measures, %3$d parts, %4$d notes\n%5$d of %6$d symbols recognised\n\nReading the PDF: %7$s s\nReading the music: %8$s s\nWriting MusicXML: %9$s s\nTotal: %10$s s</string>
+    <string name="pdf_to_musicxml_failed">The conversion failed: %1$s</string>
+    <string name="pdf_to_musicxml_no_music">no note was found: the metronome plays instead</string>
+    <string name="pdf_to_musicxml_kept">Kept with the PDF: ▶ plays it.</string>
+    <string name="pdf_to_musicxml_scanned">Scanned pages read: %1$d</string>
+    <string name="pdf_reading_music">Reading the music…</string>
+    <string name="pdf_to_musicxml_close">Close</string>
 </resources>

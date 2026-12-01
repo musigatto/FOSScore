@@ -2,6 +2,7 @@ package com.musigatto.fosscore.ui.viewer
 
 import android.app.Application
 import android.content.Context
+import android.os.SystemClock
 import android.util.Log
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
@@ -15,6 +16,7 @@ import com.musigatto.fosscore.metronome.MetronomeMode
 import com.musigatto.fosscore.metronome.MetronomeSettings
 import com.musigatto.fosscore.metronome.Tick
 import com.musigatto.fosscore.musicxml.Part
+import com.musigatto.fosscore.musicxml.Onset
 import com.musigatto.fosscore.musicxml.Playback
 import com.musigatto.fosscore.musicxml.SoundSpec
 import com.musigatto.fosscore.score.MusicXmlPages
@@ -34,6 +36,8 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlin.time.Duration.Companion.milliseconds
 
@@ -92,8 +96,48 @@ data class Loop(val on: Boolean = false, val a: Double? = null, val b: Double? =
     }
 }
 
+/**
+ * Where ▶ goes on after a pause when another page is shown: the first notes of the page on
+ * screen ([onScreen]), when none of the notes the music paused on ([cursor]) is there; null to go
+ * on from the pause (the pause on screen, or nothing known of the screen).
+ */
+internal fun resumeElsewhere(cursor: List<String>, onScreen: Set<String>, onsets: List<Onset>): Double? {
+    if (onScreen.isEmpty() || cursor.any { it in onScreen }) return null
+    return onsets.firstOrNull { o -> o.notes.any { it in onScreen } }?.quarters
+}
+
+/** Whether two lists of channel sounds are the same, channel by channel ([same] for two sounds). */
+internal fun <T> sameSounds(a: List<T?>, b: List<T?>, same: (T, T) -> Boolean): Boolean =
+    a.size == b.size && a.indices.all { i ->
+        val x = a[i]
+        val y = b[i]
+        if (x == null || y == null) x == null && y == null else same(x, y)
+    }
+
+// What the opening of a score warmed: its MIDI, read, with the channels' sounds whose samples are read
+private class Warmed(val midi: ByteArray, val song: MidiSong, val sounds: List<ChannelSound?>)
+
 /** Beats per minute shown for a tempo [factor] of the score's [writtenBpm]. */
 fun bpmOf(factor: Float, writtenBpm: Double): Int = (writtenBpm * factor).roundToInt()
+
+/**
+ * A thing made once by [make], however many ask for it at the same time: the first one makes it,
+ * the others wait for it.
+ */
+class MadeOnce<T : Any>(private val make: suspend () -> T) {
+    private val making = Mutex()
+
+    @Volatile
+    var value: T? = null
+        private set
+
+    suspend fun get(): T = value ?: making.withLock { value ?: make().also { value = it } }
+
+    /** Forgets it: the next [get] makes another. */
+    fun forget() {
+        value = null
+    }
+}
 
 /** The tempo factor for [bpm], within what the module accepts. */
 fun factorOf(bpm: Int, writtenBpm: Double): Float =
@@ -104,6 +148,14 @@ fun factorOf(bpm: Int, writtenBpm: Double): Float =
  * when the user muted them all (the bar goes on without sound); when none of the parts picked is
  * left in the file, every part plays.
  */
+/**
+ * The parts the playback panel lists, with those shown: a MusicXML score's own ([scoreParts],
+ * [shown] by its layout), or for a PDF those of the music read from it ([read], null before it is
+ * read), all shown since the PDF is the page.
+ */
+internal fun panelParts(isMusicXml: Boolean, scoreParts: List<Part>, shown: Set<String>, read: List<Part>?): Pair<List<Part>, Set<String>> =
+    if (isMusicXml) scoreParts to shown else read.orEmpty().let { ps -> ps to ps.map { it.id }.toSet() }
+
 fun heardParts(picked: Set<String>?, shown: Set<String>, parts: List<Part>): Set<String> {
     val ids = parts.map { it.id }.toSet()
     if (picked?.isEmpty() == true) return emptySet()
@@ -133,6 +185,10 @@ class PlaybackViewModel(app: Application, private val score: String) : AndroidVi
     private val _cursor = MutableStateFlow<List<String>>(emptyList())
     val cursor: StateFlow<List<String>> = _cursor.asStateFlow()
 
+    // the notes put under the cursor by hand (⏮, a long press): the page goes to them even when
+    // they were the cursor's already
+    val shown = NotesToShow()
+
     // the notes [turnAhead] bars after the cursor: where the reader looks, for the page turns
     private val _ahead = MutableStateFlow<List<String>>(emptyList())
     val ahead: StateFlow<List<String>> = _ahead.asStateFlow()
@@ -140,7 +196,8 @@ class PlaybackViewModel(app: Application, private val score: String) : AndroidVi
     /** Bars ahead of the music the pages turn (the metronome setting, shared by playback). */
     var turnAhead = 0
 
-    private val _tempo = MutableStateFlow(Settings.tempo(context, score))
+    // the tempo changed by hand holds for the session; the score's setting, else the tempo printed
+    private val _tempo = MutableStateFlow(SessionTempos.session.start(score, Settings.scoreTempo(context, score)))
     val tempo: StateFlow<Float> = _tempo.asStateFlow()
 
     // semitones the music is heard up or down, the score shown staying as it is
@@ -189,7 +246,7 @@ class PlaybackViewModel(app: Application, private val score: String) : AndroidVi
     private var pages: MusicXmlPages? = null
     private var shownParts: Set<String> = emptySet()
     private var attachedFor: Any? = null
-    private var player: LivePlayer? = null
+    private val player: LivePlayer? get() = madePlayer.value
     private var playback: Playback? = null
     // the music the player plays now, to set the parts' sounds on its channels
     private var song: MidiSong? = null
@@ -206,6 +263,8 @@ class PlaybackViewModel(app: Application, private val score: String) : AndroidVi
     private var position = 0.0
     // where ▶ starts next, when it is not "the page on screen": after ⏮, or a stop in a loop
     private var resumeAt: Double? = null
+    // what the opening of the score warmed (set off the main thread, read by ▶)
+    @Volatile private var warmed: Warmed? = null
 
     /**
      * The score to play, with the [shown] parts. [loaded] stands for what the score was loaded
@@ -230,9 +289,12 @@ class PlaybackViewModel(app: Application, private val score: String) : AndroidVi
                         val made = livePlayer()
                         it.playback(liveSound())?.let { pb ->
                             withContext(Dispatchers.Default) {
-                                val read = MidiSong.read(pb.midi)
-                                made.setSounds(channelSounds(pb, read))
+                                val read = MidiSong.read(pb.midi).holding(pb.holds)
+                                val sounds = channelSounds(pb, read)
+                                made.setSounds(sounds)
                                 made.warm(read)
+                                // ▶ takes it as it is when nothing changed
+                                warmed = Warmed(pb.midi, read, sounds)
                             }
                         }
                     }
@@ -245,14 +307,16 @@ class PlaybackViewModel(app: Application, private val score: String) : AndroidVi
     }
 
     /**
-     * ▶ / ⏸. From a pause it goes on; otherwise it starts where ⏮ put it, at the start of the
+     * ▶ / ⏸. From a pause it goes on, or starts at [onScreen] when another page is shown since;
+     * otherwise it starts where ⏮ put it, at the start of the
      * loop, or at [onScreen], the first notes of the page shown, so the music starts where the
      * eyes are.
      */
     fun playPause(onScreen: Set<String>) {
         when (_state.value) {
             PlayState.PLAYING -> pause()
-            PlayState.PAUSED -> resume()
+            // another page shown since the pause: the music starts there
+            PlayState.PAUSED -> playback?.let { resumeElsewhere(_cursor.value, onScreen, it.onsets) }?.let(::resumeFrom) ?: resume()
             PlayState.PREPARING -> Unit
             PlayState.STOPPED -> start(onScreen)
         }
@@ -271,6 +335,25 @@ class PlaybackViewModel(app: Application, private val score: String) : AndroidVi
         countIn = null
         if (playback != null && p != null) p.seek(at) else resumeAt = at
         if (pb != null) showNotesAt(pb, at) else _toFirstPage.value++
+    }
+
+    /**
+     * A long press on a measure ([quarters]: where it is first played): the music plays from
+     * there, at once when it plays, from a pause or a stop too.
+     */
+    fun playFromMeasure(quarters: Double) {
+        position = quarters
+        followPaused = false
+        countIn = null
+        when (_state.value) {
+            PlayState.PLAYING -> player?.seek(quarters)
+            PlayState.PAUSED -> resumeFrom(quarters)
+            PlayState.PREPARING -> resumeAt = quarters
+            PlayState.STOPPED -> {
+                resumeAt = quarters
+                start(emptySet())
+            }
+        }
     }
 
     fun toggleLoop() = setLoop(_loop.value.toggle())
@@ -296,7 +379,7 @@ class PlaybackViewModel(app: Application, private val score: String) : AndroidVi
         val f = factor.coerceIn(MIN_TEMPO_FACTOR, MAX_TEMPO_FACTOR)
         if (f == _tempo.value) return
         _tempo.value = f
-        Settings.setTempo(context, score, f)
+        SessionTempos.session.set(score, f)
         // the live player takes it at once
         player?.tempoFactor = f.toDouble()
     }
@@ -444,7 +527,7 @@ class PlaybackViewModel(app: Application, private val score: String) : AndroidVi
     override fun onCleared() {
         stop()
         player?.release()
-        player = null
+        madePlayer.forget()
         ScorePrecompute.playing = false
     }
 
@@ -456,6 +539,16 @@ class PlaybackViewModel(app: Application, private val score: String) : AndroidVi
     private fun resume() {
         val p = player ?: return
         playFrom(p, p.position)
+        _state.value = PlayState.PLAYING
+        follow()
+    }
+
+    // ▶ after a pause, from [quarters] (the page shown) rather than where the music paused
+    private fun resumeFrom(quarters: Double) {
+        val p = player ?: return
+        position = quarters
+        followPaused = false
+        playFrom(p, quarters)
         _state.value = PlayState.PLAYING
         follow()
     }
@@ -472,13 +565,17 @@ class PlaybackViewModel(app: Application, private val score: String) : AndroidVi
     private fun liveSound() = sound().copy(tempo = 1.0)
 
     // the player, made once with the default bank of the preferences (read the first time)
-    private suspend fun livePlayer(): LivePlayer = player ?: withContext(Dispatchers.Default) {
-        LivePlayer(SoundBank.load(context, SoundBank.usable(context, Settings.soundBank(context))))
-    }.also { made ->
-        made.onEnd = { viewModelScope.launch { onEnd() } }
-        made.muted = silent()
-        player = made
+    // and only once: the warming of an attached score and ▶ may ask for it at the same time
+    private val madePlayer = MadeOnce {
+        withContext(Dispatchers.Default) {
+            LivePlayer(SoundBank.load(context, SoundBank.usable(context, Settings.soundBank(context))))
+        }.also { made ->
+            made.onEnd = { viewModelScope.launch { onEnd() } }
+            made.muted = silent()
+        }
     }
+
+    private suspend fun livePlayer(): LivePlayer = madePlayer.get()
 
     // The sound of each channel of [music] from the parts' sounds: a part plays on the channels of
     // its tracks. Reads the banks it needs: off the main thread.
@@ -512,6 +609,7 @@ class PlaybackViewModel(app: Application, private val score: String) : AndroidVi
         pb.onsets.getOrNull(index)?.let {
             _ahead.value = emptyList()
             _cursor.value = it.notes
+            shown.show(it.notes)
         }
     }
 
@@ -521,6 +619,8 @@ class PlaybackViewModel(app: Application, private val score: String) : AndroidVi
         stop()
         _state.value = PlayState.PREPARING
         _failed.value = false
+        // how long ▶ takes to sound (the maintainer wants it under half a second)
+        val tapped = SystemClock.uptimeMillis()
         starting = viewModelScope.launch {
             try {
                 val pb = pages.playback(liveSound()) ?: run {
@@ -533,12 +633,18 @@ class PlaybackViewModel(app: Application, private val score: String) : AndroidVi
                     ?: loop.a?.takeIf { loop.on }
                     ?: pb.onsets.firstOrNull { o -> o.notes.any { it in onScreen } }?.quarters
                     ?: 0.0
-                val read = withContext(Dispatchers.Default) { MidiSong.read(pb.midi) }
+                // what the opening of the score warmed, when it is this music: read and warmed once
+                val ready = warmed?.takeIf { it.midi.contentEquals(pb.midi) }
+                val read = ready?.song ?: withContext(Dispatchers.Default) { MidiSong.read(pb.midi).holding(pb.holds) }
                 val next = livePlayer()
                 // the parts' sounds, and the samples read now, not by the first notes on the audio thread
                 withContext(Dispatchers.Default) {
-                    next.setSounds(channelSounds(pb, read))
-                    next.warm(read)
+                    val sounds = channelSounds(pb, read)
+                    next.setSounds(sounds)
+                    if (ready == null || !sameSounds(ready.sounds, sounds) { a, b -> a.font === b.font && a.bank == b.bank && a.program == b.program }) {
+                        next.warm(read)
+                        warmed = Warmed(pb.midi, read, sounds)
+                    }
                 }
                 if (!isActive) return@launch
                 next.tempoFactor = _tempo.value.toDouble()
@@ -549,6 +655,7 @@ class PlaybackViewModel(app: Application, private val score: String) : AndroidVi
                 playback = pb
                 applyClicks(pb, read)
                 playFrom(next, from)
+                Log.i(LOG_TAG, "playing ${SystemClock.uptimeMillis() - tapped} ms after ▶")
                 lastPlayback = pb
                 position = from
                 resumeAt = null
@@ -570,6 +677,8 @@ class PlaybackViewModel(app: Application, private val score: String) : AndroidVi
     private fun playFrom(p: LivePlayer, from: Double) {
         val c = metronome?.let { CountIn(it.countIn, it.meter, it.subdivision, it.accent, from) }?.takeIf { it.length > 0 }
         countIn = c
+        // the offset of the sound may have changed in the preferences since the last time
+        p.offsetMs = Settings.soundOffsetMs(context)
         if (c == null) p.play(from) else p.play(from, c.length, c.at, IntArray(c.kinds.size) { c.kinds[it].ordinal })
     }
 
@@ -585,7 +694,7 @@ class PlaybackViewModel(app: Application, private val score: String) : AndroidVi
                 val pb = pages.playback(liveSound()) ?: return@launch
                 // the samples first, then the new music with its sounds: nothing is decoded while it plays
                 val (read, sounds) = withContext(Dispatchers.Default) {
-                    val music = MidiSong.read(pb.midi)
+                    val music = MidiSong.read(pb.midi).holding(pb.holds)
                     val chosen = channelSounds(pb, music)
                     player?.warm(music, chosen)
                     music to chosen

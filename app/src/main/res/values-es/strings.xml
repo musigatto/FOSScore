@@ -156,6 +156,11 @@
     <string name="menu_settings">Ajustes</string>
     <string name="menu_hint_soon">Próximamente</string>
     <string name="menu_hint_musicxml_only">Solo partituras MusicXML</string>
+    <string name="menu_hint_after_reading">Cuando la música del PDF esté leída</string>
+    <string name="view_section_label">Vista</string>
+    <string name="view_pdf">PDF</string>
+    <string name="view_musicxml">MusicXML, la música leída del PDF</string>
+    <string name="view_layout_note">Los ajustes de diseño se aplican a la vista MusicXML.</string>
     <string name="menu_hint_not_on_musicxml">Aún no en partituras MusicXML</string>
     <string name="transposition_section_label">Transposición</string>
     <string name="transpose_label">Semitonos</string>
@@ -278,6 +283,9 @@
     <string name="prefs_midi">MIDI</string>
     <string name="prefs_midi_summary">Bancos de sonidos de la reproducción</string>
     <string name="sound_banks_hint">Los bancos SoundFont (SF2 o SF3) dan sus instrumentos a la reproducción. El banco predeterminado toca todas las partes que no tienen un sonido propio. Un banco SF3 se prepara una vez, al añadirlo, por sí solo (unos minutos en una tableta antigua): está disponible cuando sus sonidos están listos, y entonces se tocan enseguida.</string>
+    <string name="sound_offset">Desfase del sonido</string>
+    <string name="sound_offset_hint">La barra de reproducción sigue el sonido: el retardo de la salida (un altavoz Bluetooth, por ejemplo) se tiene en cuenta por sí solo. Si la barra sigue adelantada o retrasada respecto al sonido, ajústela aquí.</string>
+    <string name="sound_offset_value">%1$d ms</string>
     <string name="sound_bank_default">Banco predeterminado</string>
     <string name="sound_bank_built_in">Incluido con la aplicación</string>
     <string name="sound_bank_add">Añadir un banco de sonidos…</string>
@@ -461,4 +469,16 @@
         <item quantity="many">%1$d partituras</item>
         <item quantity="other">%1$d partituras</item>
     </plurals>
+    <!-- Prototype: a vector PDF score read into MusicXML (:pdfscore) -->
+    <string name="menu_to_musicxml">Leer la música (prototipo)</string>
+    <string name="pdf_to_musicxml_title">Leer la música (prototipo)</string>
+    <string name="pdf_to_musicxml_reading">Leyendo la página %1$d de %2$d…</string>
+    <string name="pdf_to_musicxml_recognising">Leyendo la música y escribiendo el MusicXML…</string>
+    <string name="pdf_to_musicxml_report">%1$d páginas, %2$d compases, %3$d partes, %4$d notas\n%5$d de %6$d símbolos reconocidos\n\nLectura del PDF: %7$s s\nLectura de la música: %8$s s\nEscritura del MusicXML: %9$s s\nTotal: %10$s s</string>
+    <string name="pdf_to_musicxml_failed">La conversión falló: %1$s</string>
+    <string name="pdf_to_musicxml_no_music">no se encontró ninguna nota: suena el metrónomo en su lugar</string>
+    <string name="pdf_to_musicxml_kept">Guardada con el PDF: ▶ la reproduce.</string>
+    <string name="pdf_to_musicxml_scanned">Páginas escaneadas leídas: %1$d</string>
+    <string name="pdf_reading_music">Leyendo la música…</string>
+    <string name="pdf_to_musicxml_close">Cerrar</string>
 </resources>

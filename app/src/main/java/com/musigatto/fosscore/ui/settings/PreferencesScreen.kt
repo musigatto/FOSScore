@@ -60,6 +60,11 @@ import kotlinx.coroutines.withContext
 // the list of the banks found in a folder: tall enough for a few, short enough for a phone
 private const val FOUND_HEIGHT_DP = 320
 
+// the sound's offset: its step and its bounds, in ms
+private const val OFFSET_STEP_MS = 20
+private const val OFFSET_MIN_MS = -300
+private const val OFFSET_MAX_MS = 1000
+
 // the widest the preferences get on a tablet: lines longer than this are hard to read
 private const val MAX_WIDTH_DP = 640
 
@@ -107,7 +112,10 @@ fun PreferencesScreen(onDone: () -> Unit) {
                                 Settings.setChromeStyle(context, it)
                             }
                             Section.KEYBOARD -> KeyboardSection()
-                            Section.MIDI -> SoundBanks()
+                            Section.MIDI -> {
+                                SoundBanks()
+                                SoundOffset()
+                            }
                             Section.LIBRARY -> {
                                 LibraryBackupSection()
                                 DefaultGenresRestore()
@@ -409,5 +417,28 @@ private fun SoundBanks() {
             },
             dismissButton = { TextButton(onClick = { deleting = null }) { Text(stringResource(R.string.action_cancel)) } },
         )
+    }
+}
+
+/**
+ * The offset of the sound against the playback bar: the output's own delay (a Bluetooth speaker's)
+ * is taken into account by itself; this moves the bar further, by ear, for a speaker that says
+ * less than it holds.
+ */
+@Composable
+private fun SoundOffset() {
+    val app = LocalContext.current.applicationContext
+    var offset by remember { mutableStateOf(Settings.soundOffsetMs(app)) }
+    fun set(ms: Int) {
+        offset = ms.coerceIn(OFFSET_MIN_MS, OFFSET_MAX_MS)
+        Settings.setSoundOffsetMs(app, offset)
+    }
+    Text(stringResource(R.string.sound_offset), style = MaterialTheme.typography.labelLarge, modifier = Modifier.padding(top = 16.dp))
+    Text(stringResource(R.string.sound_offset_hint), style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+    Row(verticalAlignment = Alignment.CenterVertically) {
+        OutlinedButton(onClick = { set(offset - OFFSET_STEP_MS) }, enabled = offset > OFFSET_MIN_MS) { Text("−") }
+        Text(stringResource(R.string.sound_offset_value, offset), modifier = Modifier.padding(horizontal = 16.dp), style = MaterialTheme.typography.bodyLarge)
+        OutlinedButton(onClick = { set(offset + OFFSET_STEP_MS) }, enabled = offset < OFFSET_MAX_MS) { Text("+") }
+        if (offset != 0) TextButton(onClick = { set(0) }, modifier = Modifier.padding(start = 8.dp)) { Text("0") }
     }
 }

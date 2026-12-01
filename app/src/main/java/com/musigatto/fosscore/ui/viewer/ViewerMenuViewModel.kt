@@ -32,23 +32,29 @@ enum class ViewerMenuItem(val group: Int) {
     METRONOME(1), TUNER(1), PIANO(1), PLAYBACK(1),
     LINKS(2),
     ANNOTATE(3), PAGES(3),
-    EXPORT(4), SHARE(4),
+    EXPORT(4), SHARE(4), TO_MUSICXML(4),
     SETTINGS(5),
 }
 
-/** Why an entry can or cannot be used now. Only [READY] entries react to a tap. */
-enum class MenuItemState { READY, SOON, MUSICXML_ONLY, NOT_ON_MUSICXML }
+/**
+ * Why an entry can or cannot be used now. Only [READY] entries react to a tap. [AFTER_READING]:
+ * a PDF's entry, until its music is read in full (its companion).
+ */
+enum class MenuItemState { READY, SOON, MUSICXML_ONLY, NOT_ON_MUSICXML, AFTER_READING }
 
 /** Which entries work for this score. */
-fun menuItemState(item: ViewerMenuItem, isMusicXml: Boolean): MenuItemState =
+fun menuItemState(item: ViewerMenuItem, isMusicXml: Boolean, playable: Boolean = isMusicXml): MenuItemState =
     when (item) {
         ViewerMenuItem.LIBRARY, ViewerMenuItem.SETLIST, ViewerMenuItem.DISPLAY, ViewerMenuItem.METRONOME, ViewerMenuItem.SETTINGS -> MenuItemState.READY
+        // a PDF plays its music once read (its companion), and is then shown as the PDF or as that music
         ViewerMenuItem.LAYOUT, ViewerMenuItem.PLAYBACK ->
-            if (isMusicXml) MenuItemState.READY else MenuItemState.MUSICXML_ONLY
+            if (isMusicXml || playable) MenuItemState.READY else MenuItemState.AFTER_READING
         // a MusicXML score's marks hang on its measures, so they follow the music (MusicXmlMarks)
         ViewerMenuItem.ANNOTATE -> MenuItemState.READY
         // the export writes the marks into a copy of the PDF: a MusicXML score has no PDF to copy
         ViewerMenuItem.SHARE -> if (isMusicXml) MenuItemState.NOT_ON_MUSICXML else MenuItemState.READY
+        // prototype: a vector PDF read into a MusicXML score
+        ViewerMenuItem.TO_MUSICXML -> if (isMusicXml) MenuItemState.NOT_ON_MUSICXML else MenuItemState.READY
         else -> MenuItemState.SOON
     }
 

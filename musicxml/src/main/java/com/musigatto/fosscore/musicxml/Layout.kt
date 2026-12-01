@@ -10,7 +10,9 @@ import org.json.JSONObject
  * shows them all) with lyrics placed as [lyrics], keeping the lyrics of the parts left out when
  * [hiddenLyrics]. [marginTop] and [marginBottom] pixels of every page stay free of music, for
  * bars the viewer draws over the page. [annotating] spaces the lines of music out, to leave room
- * for annotations between them.
+ * for annotations between them. [fileBreaks] keeps the lines and pages the file writes (the
+ * MusicXML read from a PDF keeps the PDF's) and spreads the lines over each page as the PDF
+ * does, where the music is otherwise broken to fit the page and packed at its top.
  */
 data class LayoutSpec(
     val width: Int,
@@ -22,7 +24,8 @@ data class LayoutSpec(
     val hiddenLyrics: Boolean = false,
     val marginTop: Int = 0,
     val marginBottom: Int = 0,
-    val annotating: Boolean = false
+    val annotating: Boolean = false,
+    val fileBreaks: Boolean = false
 ) {
     init {
         require(width > 0 && height > 0) { "empty viewport" }
@@ -94,7 +97,7 @@ internal object VerovioOptions {
         put("pageMarginBottom", MARGIN + spec.marginBottom * 100 / spec.scale)
         // the number of each measure and staff in the SVG (data-n): what annotations hang on
         put("svgAdditionalAttribute", JSONArray(listOf("measure@n", "staff@n")))
-        put("breaks", "auto")
+        put("breaks", if (spec.fileBreaks) "encoded" else "auto")
         put("footer", "none")
         put("header", "auto")
         put("adjustPageHeight", false)
@@ -104,6 +107,17 @@ internal object VerovioOptions {
         put("transpose", interval(spec.semitones))
         put("lyricWordSpace", LYRIC_WORD_SPACE)
         if (spec.annotating) put("spacingSystem", ANNOTATION_SYSTEM_SPACING)
+        // the lines of a page laid out like its PDF spread over the page, as the PDF's do
+        if (spec.fileBreaks) {
+            put("justifyVertically", true)
+            put("justificationMaxVertical", 1.0)
+            // the lines spread apart, not the staves of one line (a piano's two, a voice over its piano)
+            put("justificationBraceGroup", 0.0)
+            put("justificationBracketGroup", 0.0)
+            put("justificationStaff", 0.0)
+            // and its last line goes across the page, as the PDF's
+            put("minLastJustification", 0.0)
+        }
     }
 
     /** The cheapest layout (one endless system), for a toolkit that is never drawn. */

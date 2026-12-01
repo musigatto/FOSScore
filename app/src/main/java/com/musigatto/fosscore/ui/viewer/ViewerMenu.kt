@@ -56,6 +56,7 @@ internal val ViewerMenuItem.icon: String
         ViewerMenuItem.PAGES -> LINE_PAGES
         ViewerMenuItem.EXPORT -> LINE_EXPORT
         ViewerMenuItem.SHARE -> LINE_SHARE
+        ViewerMenuItem.TO_MUSICXML -> LINE_EXPORT
         ViewerMenuItem.SETTINGS -> LINE_SETTINGS
     }
 
@@ -76,6 +77,7 @@ internal fun ViewerMenuItem.label(): String = stringResource(
         ViewerMenuItem.PAGES -> R.string.menu_pages
         ViewerMenuItem.EXPORT -> R.string.menu_export
         ViewerMenuItem.SHARE -> R.string.menu_share
+        ViewerMenuItem.TO_MUSICXML -> R.string.menu_to_musicxml
         ViewerMenuItem.SETTINGS -> R.string.menu_settings
     }
 )
@@ -86,6 +88,7 @@ private fun MenuItemState.hint(): String? = when (this) {
     MenuItemState.SOON -> stringResource(R.string.menu_hint_soon)
     MenuItemState.MUSICXML_ONLY -> stringResource(R.string.menu_hint_musicxml_only)
     MenuItemState.NOT_ON_MUSICXML -> stringResource(R.string.menu_hint_not_on_musicxml)
+    MenuItemState.AFTER_READING -> stringResource(R.string.menu_hint_after_reading)
 }
 
 /**
@@ -97,6 +100,7 @@ private fun MenuItemState.hint(): String? = when (this) {
 @Composable
 fun ViewerMenuPanel(
     isMusicXml: Boolean,
+    playable: Boolean = isMusicXml,
     onSelect: (ViewerMenuItem) -> Unit,
     onDismiss: () -> Unit,
     modifier: Modifier = Modifier,
@@ -131,7 +135,7 @@ fun ViewerMenuPanel(
                         HorizontalDivider(Modifier.padding(vertical = 4.dp))
                         group = item.group
                     }
-                    val state = menuItemState(item, isMusicXml)
+                    val state = menuItemState(item, isMusicXml, playable)
                     MenuRow(item.icon, item.label(), state.hint(), state == MenuItemState.READY) {
                         onSelect(item)
                     }
@@ -185,8 +189,11 @@ fun ScoreLayoutOverlay(
     onPartShown: (String, Boolean) -> Unit,
     onDismiss: () -> Unit,
     modifier: Modifier = Modifier,
+    // the MusicXML view of a PDF: the choice to go back to the PDF comes first
+    view: ScoreView? = null,
 ) {
     PanelOverlay(stringResource(R.string.menu_layout), onDismiss, modifier) {
+        view?.let { ViewChoice(it) }
         SectionLabel(stringResource(R.string.engraving_section_label))
         NumberFieldRow(
             label = stringResource(R.string.note_size_label),

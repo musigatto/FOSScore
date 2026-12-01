@@ -4,6 +4,7 @@ import android.media.AudioAttributes
 import android.media.AudioFormat
 import android.media.AudioManager
 import android.media.AudioTrack
+import android.os.Build
 import android.os.Process
 import android.util.Log
 import java.util.concurrent.ConcurrentLinkedQueue
@@ -22,8 +23,13 @@ private const val BUFFER_BLOCKS = 12
 // after the last note, the time its sound is left to ring before the end is called
 private const val TAIL_QUARTERS = 2.0
 
-// the blocks remembered to tell where the music heard is (the buffer and some more)
-private const val HISTORY = BUFFER_BLOCKS * 8
+// the blocks remembered to tell where the music heard is: the buffer, and the output's latency
+// behind it (a Bluetooth speaker's, some tenths of a second), about six seconds
+private const val HISTORY = 1024
+
+// the blocks between two readings of the output's latency (it changes when a speaker connects)
+// and of the underruns (about half a second)
+private const val CHECK_BLOCKS = 80
 
 // the blocks written before the track starts: it starts with music ready, not on an empty buffer
 private const val PREFILL_BLOCKS = BUFFER_BLOCKS - 2
@@ -69,6 +75,12 @@ class LivePlayer(private val font: SoundFont, val sampleRate: Int = AudioTrack.g
      * the music's own sound does not change. [muted] silences the music, not the clicks.
      */
     @Volatile var clicking = false
+
+    /** The user's own offset of the sound, in ms, over the latency the output tells (negative: earlier). */
+    @Volatile var offsetMs = 0
+
+    // the frames from the track's head to the ear (see [OutputLatency])
+    @Volatile private var latencyFrames = 0L
 
     /** Called on the audio thread when the music ends (not while looping). */
     @Volatile var onEnd: (() -> Unit)? = null
@@ -133,7 +145,7 @@ class LivePlayer(private val font: SoundFont, val sampleRate: Int = AudioTrack.g
             } catch (e: IllegalStateException) {
                 return pausedAt
             }
-            return heardAt(head - headBase)
+            return heardAt(head - headBase - latencyFrames)
         }
 
     /**
@@ -226,6 +238,8 @@ class LivePlayer(private val font: SoundFont, val sampleRate: Int = AudioTrack.g
         historyCount = 0
         written = 0L
         headBase = t.playbackHeadPosition.toLong() and 0xFFFFFFFFL
+        checkOutput(t)
+        Log.i(LOG_TAG, "play from $from (count-in $countIn), output latency ${latencyFrames * 1000 / sampleRate} ms")
         playing = true
         // the audio thread starts the track once it has written the first blocks
         thread = Thread({ loop(t) }, "live-player").apply { start() }
@@ -236,6 +250,7 @@ class LivePlayer(private val font: SoundFont, val sampleRate: Int = AudioTrack.g
         // the end of the song stops the audio thread by itself: the track is still to stop
         if (thread == null) return
         val heard = position
+        Log.i(LOG_TAG, "pause at $heard")
         playing = false
         thread?.join(500)
         thread = null
@@ -396,6 +411,7 @@ class LivePlayer(private val font: SoundFont, val sampleRate: Int = AudioTrack.g
                             continue
                         }
                         playing = false
+                        Log.i(LOG_TAG, "end of the music at $at")
                         onEnd?.invoke()
                         break
                     }
@@ -419,9 +435,13 @@ class LivePlayer(private val font: SoundFont, val sampleRate: Int = AudioTrack.g
                 }
                 // the block's render time over its own time: past the time, the music would lag
                 if (done > 0) {
-                    budget.update((System.nanoTime() - started) / (done * 1e9f / sampleRate))
+                    val load = (System.nanoTime() - started) / (done * 1e9f / sampleRate)
+                    budget.update(load)
+                    // fewer voices: notes cut short or not heard (a slow tablet, the score read meanwhile)
+                    if (budget.limit != synth.voiceLimit) Log.i(LOG_TAG, "voices ${synth.voiceLimit} -> ${budget.limit} at $at (load ${(load * 100).toInt()} %)")
                     synth.voiceLimit = budget.limit
                 }
+                if (blocks % CHECK_BLOCKS == 0) checkOutput(t)
                 if (done > 0) t.write(block, 0, done * 2, AudioTrack.WRITE_BLOCKING)
                 written += done
             }
@@ -430,6 +450,22 @@ class LivePlayer(private val font: SoundFont, val sampleRate: Int = AudioTrack.g
         } catch (e: Exception) {
             Log.e(LOG_TAG, "live player stopped: ${e.message}", e)
             playing = false
+        }
+    }
+
+    // the output's latency read again, and the underruns since the last check logged: the track ran
+    // out of music to play (a gap in the sound)
+    private var underruns = 0
+
+    private fun checkOutput(t: AudioTrack) {
+        val reported = OutputLatency.trackLatencyMs(t)
+        val frames = OutputLatency.frames(reported, t.bufferSizeInFrames, sampleRate, offsetMs)
+        if (frames != latencyFrames) Log.i(LOG_TAG, "output latency ${frames * 1000 / sampleRate} ms (track says $reported ms, offset $offsetMs ms)")
+        latencyFrames = frames
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+            val count = t.underrunCount
+            if (count > underruns) Log.w(LOG_TAG, "underruns +${count - underruns} at $at, voices ${synth.voiceLimit}")
+            underruns = count
         }
     }
 

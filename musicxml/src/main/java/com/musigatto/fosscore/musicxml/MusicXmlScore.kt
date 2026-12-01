@@ -53,6 +53,46 @@ class MusicXmlScore private constructor(private val doc: Document) {
 
     val info: ScoreInfo = readInfo()
 
+    /**
+     * The notes and rests held by a fermata, by measure (0 up, as the parts have them): where each
+     * starts in its measure and where it ends, in quarter notes. Every part's: one fermata holds
+     * the whole music.
+     */
+    val fermatas: Map<Int, List<Hold>> by lazy { readFermatas() }
+
+    private fun readFermatas(): Map<Int, List<Hold>> {
+        val out = sortedMapOf<Int, MutableList<Hold>>()
+        for (part in root.children("part")) {
+            var divisions = 1
+            part.children("measure").forEachIndexed { index, measure ->
+                var time = 0
+                var onset = 0
+                for (e in measure.children()) {
+                    val duration = e.child("duration")?.text()?.toIntOrNull() ?: 0
+                    when (e.tagName) {
+                        "attributes" -> e.child("divisions")?.text()?.toIntOrNull()?.takeIf { it > 0 }?.let { divisions = it }
+                        "backup" -> time -= duration
+                        "forward" -> time += duration
+                        "note" -> {
+                            // a grace note takes no time: nothing to hold
+                            if (e.child("grace") != null) continue
+                            if (e.child("chord") == null) {
+                                onset = time
+                                time += duration
+                            }
+                            val held = e.child("notations")?.child("fermata") != null
+                            if (held && duration > 0) {
+                                out.getOrPut(index) { mutableListOf() } +=
+                                    Hold(onset.toDouble() / divisions, (onset + duration).toDouble() / divisions)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        return out
+    }
+
     /** True when most lyrics of the file ask to be drawn above the staff. */
     private val lyricsAboveInFile: Boolean = doc.getElementsByTagName("lyric").let { lyrics ->
         val places = (0 until lyrics.length).map { (lyrics.item(it) as Element).getAttribute("placement") }
@@ -78,8 +118,12 @@ class MusicXmlScore private constructor(private val doc: Document) {
             .map { words -> words.getAttribute("font-size").toFloatOrNull()?.let { Math.round(it / wordSize * 100) } }
     }
 
-    /** The score changed as [filter] asks, as MusicXML text for Verovio. */
-    fun prepare(filter: ScoreFilter = ScoreFilter()): String {
+    /**
+     * The score changed as [filter] asks, as MusicXML text for Verovio. [played]: the copy the
+     * music is made from, never drawn, with its articulations written as they sound
+     * ([detachStaccatos]).
+     */
+    fun prepare(filter: ScoreFilter = ScoreFilter(), played: Boolean = false): String {
         // Android's DOM cannot clone a Document, and parsing it again takes more than a second
         // on slow tablets: change the DOM in place, serialize, then undo every change in reverse.
         val undo = mutableListOf<() -> Unit>()
@@ -93,12 +137,80 @@ class MusicXmlScore private constructor(private val doc: Document) {
                     lyricsUnderSystem(undo)
                 }
                 setPrograms(filter.programs, undo)
+                if (played) detachStaccatos(undo)
             }
             return serialize()
         } finally {
             undo.asReversed().forEach { it() }
         }
     }
+
+    /**
+     * Verovio's MIDI plays a staccato note for all its value. Here a note (or chord) with a
+     * staccato or staccatissimo sounds a quarter of its value (half when its duration cannot be
+     * split in four); the rest of it is silence in its voice, written as invisible rests: a
+     * `<forward>` at the end of a measure is dropped by Verovio, which then plays the measure
+     * short. Left as written: a grace note, a note whose tie goes on, a tuplet's note, a value
+     * with no shorter type or an odd duration.
+     */
+    private fun detachStaccatos(undo: MutableList<() -> Unit>) {
+        for (measure in root.children("part").flatMap { it.children("measure") }) {
+            val elements = measure.children()
+            var i = 0
+            while (i < elements.size) {
+                val first = elements[i]
+                // the chord: this note and the notes marked <chord/> after it
+                var last = i
+                while (last + 1 < elements.size && elements[last + 1].tagName == "note" && elements[last + 1].child("chord") != null) last++
+                val chord = elements.subList(i, last + 1)
+                i = last + 1
+                if (first.tagName != "note" || first.child("chord") != null) continue
+                if (chord.none { it.isDetached() }) continue
+                if (chord.any { n ->
+                        n.child("grace") != null || n.child("time-modification") != null ||
+                            n.children("tie").any { it.getAttribute("type") == "start" }
+                    }) continue
+                val duration = first.child("duration")?.text()?.toIntOrNull() ?: continue
+                val type = first.child("type")?.text() ?: continue
+                val half = SHORTER[type] ?: continue
+                val quarter = SHORTER[half]
+                if (duration <= 0 || duration % 2 != 0) continue
+                // sounding, then silent: a quarter, then a half and a quarter; or two halves
+                val (sound, silences) = if (quarter != null && duration % 4 == 0) {
+                    (duration / 4 to quarter) to listOf(duration / 2 to half, duration / 4 to quarter)
+                } else {
+                    (duration / 2 to half) to listOf(duration / 2 to half)
+                }
+                for (note in chord) {
+                    note.child("duration")?.let { setText(it, sound.first.toString(), undo) }
+                    note.child("type")?.let { setText(it, sound.second, undo) }
+                }
+                val after = chord.last().nextSibling
+                for ((length, value) in silences) {
+                    val rest = silentRest(first, length, value)
+                    measure.insertBefore(rest, after)
+                    undo += { measure.removeChild(rest) }
+                }
+            }
+        }
+    }
+
+    /** An invisible rest of [duration] and [type], in [note]'s voice and staff, with its dots. */
+    private fun silentRest(note: Element, duration: Int, type: String): Element {
+        val rest = doc.createElement("note")
+        rest.setAttribute("print-object", "no")
+        rest.appendChild(doc.createElement("rest"))
+        rest.appendChild(doc.createElement("duration").apply { textContent = duration.toString() })
+        note.child("voice")?.let { rest.appendChild(it.cloneNode(true)) }
+        rest.appendChild(doc.createElement("type").apply { textContent = type })
+        note.children("dot").forEach { rest.appendChild(it.cloneNode(true)) }
+        note.child("staff")?.let { rest.appendChild(it.cloneNode(true)) }
+        return rest
+    }
+
+    private fun Element.isDetached(): Boolean =
+        child("notations")?.children("articulations").orEmpty()
+            .any { a -> a.child("staccato") != null || a.child("staccatissimo") != null }
 
     private fun serialize(): String {
         val out = StringWriter()
@@ -402,6 +514,12 @@ class MusicXmlScore private constructor(private val doc: Document) {
     }
 
     companion object {
+        // a note value and the one half as long, for a staccato played (its dots stay)
+        private val SHORTER = mapOf(
+            "breve" to "whole", "whole" to "half", "half" to "quarter", "quarter" to "eighth",
+            "eighth" to "16th", "16th" to "32nd", "32nd" to "64th", "64th" to "128th",
+        )
+
         // Length of each beat unit in quarter notes.
         private val BEAT_UNITS = mapOf(
             "whole" to 4.0, "half" to 2.0, "quarter" to 1.0, "eighth" to 0.5, "16th" to 0.25
@@ -425,7 +543,55 @@ class MusicXmlScore private constructor(private val doc: Document) {
             require(doc.documentElement.tagName.startsWith("score-")) { "not a MusicXML score" }
             hideInvisibleNotes(doc)
             rankMeasures(doc)
+            nameNotes(doc)
+            giveChannels(doc)
             return MusicXmlScore(doc)
+        }
+
+        /**
+         * Gives every part that names no MIDI channel one of its own, the first free one (never the
+         * drums' 10, and again from 1 past 16). Verovio plays such parts on the first channel, all
+         * together, and the player gives a channel one instrument: a flute chosen for the voice
+         * played every part (the music read from a PDF names none).
+         */
+        private fun giveChannels(doc: Document) {
+            val scoreParts = doc.documentElement.child("part-list")?.children("score-part").orEmpty()
+            val used = scoreParts.flatMap { p ->
+                p.children("midi-instrument").mapNotNull { it.child("midi-channel")?.textContent?.trim()?.toIntOrNull() }
+            }.toMutableSet()
+            val melodic = (1..MIDI_CHANNELS).filter { it != DRUM_CHANNEL }
+            val free = melodic.filter { it !in used }.toMutableList()
+            var shared = 0
+            for (part in scoreParts) {
+                if (part.children("midi-instrument").any { it.child("midi-channel") != null }) continue
+                // more parts than channels: they share them again from the first
+                val channel = free.removeFirstOrNull() ?: melodic[shared++ % melodic.size]
+                val instrument = part.children("midi-instrument").firstOrNull()
+                    ?: doc.createElement("midi-instrument").also {
+                        it.setAttribute("id", part.getAttribute("id") + "-I1")
+                        part.appendChild(it)
+                    }
+                // midi-channel comes first in a midi-instrument
+                instrument.insertBefore(doc.createElement("midi-channel").apply { textContent = channel.toString() }, instrument.firstChild)
+            }
+        }
+
+        private const val MIDI_CHANNELS = 16
+        private const val DRUM_CHANNEL = 10
+
+        /**
+         * Gives every note without an id one from its place (part, measure, note, 1 up): the music
+         * is played from a copy of the score in the order it is played ([Unfold]), shown from the
+         * score itself, and the cursor finds the notes played on the pages drawn by their ids.
+         */
+        private fun nameNotes(doc: Document) {
+            doc.documentElement.children("part").forEachIndexed { p, part ->
+                part.children("measure").forEachIndexed { m, measure ->
+                    measure.children("note").forEachIndexed { k, note ->
+                        if (!note.hasAttribute("id")) note.setAttribute("id", "fosscore-n${p + 1}-${m + 1}-${k + 1}")
+                    }
+                }
+            }
         }
 
         /**
